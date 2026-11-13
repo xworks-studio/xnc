@@ -382,3 +382,40 @@ src/native/uia/
 4. 审计：open/close 各一行 audit_logs。
 5. 升级链：新版本 setup 静默升级后 `xnc-uia --version` 随六二进制同源。
 6. CI 六矩阵全绿（installer-dryrun 产出含 xnc-uia.exe）。
+
+## 17. 实施与验收记录（2026-11-13，Phase 1）
+
+分支 `feature/computer-use`（11 commits）。验收环境：dev 栈
+（LABS-DEV docker compose dev overlay）+ XIAOXIN dev agent
+（prod 通道隔离，dev-topology.md 闭环）。spec §16 全项通过：
+
+| # | 验收项 | 结果 |
+|---|---|---|
+| 1 | `xnc cu apps` 列窗口 | ✅ XIAOXIN 真机（Notepad/Settings 三窗口） |
+| 2 | JSONL 控制器全树 snapshot | ✅ Notepad 46 节点（Document/MenuBar/工具栏/状态栏/TitleBar） |
+| 3 | click（UIA Invoke） | ✅ File/Edit 菜单打开 |
+| 4 | type_text（Value Pattern） | ✅ 文本落 Notepad，标题栏变 `*Second line via CU.`（远程实证） |
+| 5 | press_key（窗口消息路径） | ✅ enter 键入 |
+| 6 | 失效纪律 | ✅ 移窗后 `CU_STALE_REF geometry drifted: cached [420 260 960 571] now [500 300 1040 611]`，重快照恢复 |
+| 7 | 密码红线 | ✅ 快照 value 恒 `<redacted>` + act 拒绝 `CU_PASSWORD_FIELD`（WinForms 密码探针，本地同代码路径） |
+| 8 | relay sdata 路由 | ✅ server 集成测试 `TestCuRoutedViaRelay`（CU 双腿 URL 指向 relay，SESSION_OPEN kind 断言） |
+| 9 | RBAC/限额 | ✅ `TestCuStartRBAC`（viewer 403/operator 202）+ `TestCuPerNodeLimit`（第三会话 409） |
+
+**实施偏离记录**：
+- §6.2 选型 C++ 改为 **Go（go-ole 手工 UIA COM 虚表）**——shellhost
+  模板复用约 80% 基建（winio/HMAC/JSON/测试链），UIA 虚表子集有界；
+  实施中借 MSVC C 地面真值探针排掉两类致命调用约定 bug（出参双重
+  解引用、包装器误作 this），已固化为本地桌面冒烟测试
+  （backend_local_test.go / password_local_test.go）。
+- §6.1 START_TOOL 落地时 XNC_CORE_PIPE_NAME 环境变量仅
+  `--service` 分支生效——dev 形态用 `--pipe-name` 旗标（生产经
+  安装器的服务形态不受影响）。
+- dev 环境坑（已记 AGENTS.md）：Defender 隔离未及时签名的 exe；
+  PS5.1 无 BOM 中文脚本解析崩（build.ps1/xnc.iss 已加 BOM）；
+  本地 cargo/hwcodec 构建失败待查。
+
+**Phase 0 问题回答（由本次实施顺带证实）**：① 用户令牌会话内 UIA
+全功能可用；② UIA 全树/操作在 XIAOXIN/本地桌面稳定（修掉调用约定
+bug 后）；③ PrintWindow/锁屏边界未测（MVP 无截图，Phase 2 补）；
+⑤ Go+go-ole 选型终审通过；⑥ Notepad 全树 46 节点，dev 链路（含
+公网往返）单次 snapshot 秒级内完成。
