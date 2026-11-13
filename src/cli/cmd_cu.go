@@ -32,6 +32,8 @@ import (
 )
 
 func newCUCmd() *cobra.Command {
+	var budget int
+	var globalInput bool
 	cmd := &cobra.Command{
 		Use:   "cu <node> [apps]",
 		Short: "Computer-use: enumerate and drive a node's GUI by element semantics (UIA)",
@@ -40,16 +42,30 @@ func newCUCmd() *cobra.Command {
 			"  xnc cu <node>                 controller: JSONL commands on stdin, one JSON response per line",
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if len(args) > 1 && args[1] == "apps" {
-				return runCUApps(cmd, args[0])
+			body := map[string]any{}
+			if budget > 0 {
+				body["budget"] = budget
 			}
-			return runCUController(cmd, args[0])
+			if globalInput {
+				body["globalInput"] = true
+			}
+			if len(args) > 1 && args[1] == "apps" {
+				return runCUApps(cmd, args[0], body)
+			}
+			return runCUController(cmd, args[0], body)
 		},
 	}
+	addJSONFlag(cmd)
+	cmd.Flags().IntVar(&budget, "budget", 0,
+		"element tree budget for the session (0 = engine default 1200)")
+	cmd.Flags().BoolVar(&globalInput, "global-input", false,
+		"request the real-input (SendInput) session half-gate; the node-side XNC_CU_GLOBAL_INPUT=1 machine knob must also be set")
 	return cmd
 }
 
-// cuOpenSession 开 CU 会话并拨 WS（apps 与控制器共用）。
+// cuOpenSession 开 CU 会话并拨 WS（apps 与控制器共用;body 携带
+// budget/globalInput 请求字段,2026-11-13 审查:此前恒空体,真实输入的
+// 会话侧半门禁从 CLI 永远够不着）。')
 func cuOpenSession(cmd *cobra.Command, nodeRef string, body map[string]any) (*websocket.Conn, *cuClient, error) {
 	cl, usage := dial(cmd, true)
 	if usage != "" {
@@ -113,8 +129,8 @@ func (c *cuClient) recv(ctx context.Context) (*proto.CuFrame, *proto.APIError) {
 }
 
 // runCUApps 无状态便捷命令：snapshot(apps) → 表格/JSON 打印 → 关会话。
-func runCUApps(cmd *cobra.Command, nodeRef string) error {
-	ws, cu, err := cuOpenSession(cmd, nodeRef, map[string]any{})
+func runCUApps(cmd *cobra.Command, nodeRef string, body map[string]any) error {
+	ws, cu, err := cuOpenSession(cmd, nodeRef, body)
 	if err != nil {
 		return err
 	}
@@ -122,13 +138,19 @@ func runCUApps(cmd *cobra.Command, nodeRef string) error {
 
 	ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
 	defer cancel()
-	sf, _ := proto.NewCuFrame(proto.CuTypeSnapshot, proto.CuSnapshot{Scope: "apps"})
-	if err := cu.send(ctx, sf); err != nil {
+	sf, ferr := proto.NewCuFrame(proto.CuTypeSnapshot, proto.CuSnapshot{Scope: "apps"})
+	if ferr == nil {
+		ferr = cu.send(ctx, sf)
+	}
+	if ferr != nil {
 		return failAPI(cmd, proto.Err(0, "NETWORK", err.Error()))
 	}
 	f, apiErr := cu.recv(ctx)
 	if apiErr != nil {
 		return failAPI(cmd, apiErr)
+	}
+	if f.Type != proto.CuTypeTree {
+		return failAPI(cmd, proto.Err(0, "PROTOCOL", "unexpected frame type "+f.Type))
 	}
 	var tree proto.CuTree
 	if err := json.Unmarshal(f.Payload, &tree); err != nil {
@@ -166,8 +188,8 @@ type cuCommand struct {
 
 // runCUController 有状态控制器:逐行读 stdin 命令 → 发 CU 帧 → 逐行打印
 // envelope 响应。EOF/quit/致命错误退出。
-func runCUController(cmd *cobra.Command, nodeRef string) error {
-	ws, cu, err := cuOpenSession(cmd, nodeRef, map[string]any{})
+func runCUController(cmd *cobra.Command, nodeRef string, body map[string]any) error {
+	ws, cu, err := cuOpenSession(cmd, nodeRef, body)
 	if err != nil {
 		return err
 	}
@@ -192,12 +214,22 @@ func runCUController(cmd *cobra.Command, nodeRef string) error {
 		var f *proto.CuFrame
 		switch c.Cmd {
 		case "snapshot":
-			f, _ = proto.NewCuFrame(proto.CuTypeSnapshot, proto.CuSnapshot{
+			nf, ferr := proto.NewCuFrame(proto.CuTypeSnapshot, proto.CuSnapshot{
 				Scope: c.Scope, Pid: c.Pid, Budget: c.Budget})
+			if ferr != nil {
+				PrintJSON(false, nil, proto.Err(0, proto.CodeInternal, ferr.Error()))
+				continue
+			}
+			f = nf
 		case "act":
-			f, _ = proto.NewCuFrame(proto.CuTypeAct, proto.CuAct{
+			nf, ferr := proto.NewCuFrame(proto.CuTypeAct, proto.CuAct{
 				Ref: c.Ref, Action: c.Action, Text: c.Text, Key: c.Key,
 				Method: c.Method, Clicks: c.Clicks})
+			if ferr != nil {
+				PrintJSON(false, nil, proto.Err(0, proto.CodeInternal, ferr.Error()))
+				continue
+			}
+			f = nf
 		case "quit":
 			return nil
 		case "":
@@ -212,8 +244,11 @@ func runCUController(cmd *cobra.Command, nodeRef string) error {
 		}
 		resp, apiErr := cu.recv(ctx)
 		if apiErr != nil {
+			// CU_ERROR = 会话级终态(引擎死亡/不支持/离线),agent 随后即
+			// 关 WS——继续循环只会在下一次 send 上以 NETWORK 二次报错,
+			// 且退出码依赖输入顺序(审查 P1)。作为末行输出并按稳定码退出。')
 			PrintJSON(false, nil, apiErr)
-			continue
+			return failAPI(cmd, apiErr)
 		}
 		var data any
 		switch resp.Type {

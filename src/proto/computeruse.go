@@ -79,7 +79,7 @@ type CuApp struct {
 	Name   string      `json:"name,omitempty"`   // 进程映像名
 	Title  string      `json:"title,omitempty"`  // 窗口标题
 	Hwnd   uint64      `json:"hwnd,omitempty"`
-	Rect   [4]int      `json:"rect,omitempty"`   // 逻辑像素 [l,t,r,b]
+	Rect   [4]int      `json:"rect"`             // 逻辑像素 [l,t,r,b]([0,0,0,0]=无 HWND 元素,语义未知)
 	Root   *CuElement  `json:"root,omitempty"`   // Scope=all 时携带窗口元素树根
 }
 
@@ -91,7 +91,7 @@ type CuElement struct {
 	Role     string        `json:"role,omitempty"`     // 控件类型名(Button/Edit/…)
 	Name     string        `json:"name,omitempty"`
 	Value    string        `json:"value,omitempty"`
-	Rect     [4]int        `json:"rect,omitempty"`     // 逻辑像素(屏幕坐标)
+	Rect     [4]int        `json:"rect"`               // 逻辑像素(屏幕坐标;定长数组 omitempty 无效,故不带)
 	Enabled  *bool         `json:"enabled,omitempty"`
 	Password bool          `json:"password,omitempty"`
 	Patterns []string      `json:"patterns,omitempty"` // 可用 Pattern 名(invoke/value)
