@@ -293,8 +293,10 @@ src/native/uia/
    （现成）+ Phase 2 动作级 `CU_AUDIT` 控制消息（agent → server，照
    `UPDATE_AUDIT` 模式：action/ref 摘要/app 名进 audit_logs jsonb）。
 3. **输入双门禁**：真实 SendInput 路径须 ① 会话 params `globalInput:true`
-   **且** ② 节点机器环境 `XNC_CU_GLOBAL_INPUT=1`（注册表环境，服务不透传
-   ——契约 #4）；Phase 2 起再加 ③ desktopLeases 仲裁租约（§12）。
+   **且** ② 节点侧环境旋钮 `XNC_CU_GLOBAL_INPUT=1`（读法 = 引擎进程
+   环境（用户环境块，HKCU 级亦可）∨ HKLM 会话管理器环境——**允许
+   用户级设定**，初稿"仅机器环境"措辞作废；服务环境不透传——契约 #4）；
+   Phase 2 起再加 ③ desktopLeases 仲裁租约（§12）。
 4. **密码红线**（§3.4）：无旋钮、无绕过；`value` 序列化对 `IsPassword`
    元素恒置 `<redacted>`。
 5. **argv 零密钥**：xnc-uia argv 仅 pipe 名与日志路径；secret 走 stdin
@@ -318,21 +320,17 @@ src/native/uia/
 
 > 全部通过才进 Phase 1 实施。实验遵守 AGENTS.md §3：实验机上做，本机不装。
 
-- [ ] **① UIA 会话边界**：经 core kind=0（用户令牌 + 会话重打）spawn 的
-      进程内，`IUIAutomation` 能否正常枚举/操作活动控制台会话元素
-      （用 xnc-shell 路径现造一个最小测试 exe，或临时扩展 `--diag-spawn`）。
-      预期：可行（同会话 medium IL）；任何 UIA 客户端跨会话限制在此路径
-      不应出现。
-- [ ] **② 提权窗口边界**：对"以管理员运行"的目标（如提升后的 cmd）枚举
-      可见、Invoke 被拒的行为确认 → 固化为 `CU_HIGH_INTEGRITY` 拒绝码。
-- [ ] **③ 锁屏行为**：Win+L 后 UIA 枚举/Pattern 调用各走到哪一步
-      （决定文档化边界与 SAS 引导话术）。
-- [ ] **④ PrintWindow 路径**：盒盖（无物理输出）与 IDD 虚拟屏两种形态下
-      `PW_RENDERFULLCONTENT` 是否出图（决定截图兜底策略与 §12.1 价值）。
-- [ ] **⑤ 选型终审**：C++ 裸写 UIA COM 的骨架（树遍历 + 一个 Invoke）打样
-      vs Rust uiautomation-rs 成熟度复核；结论回填 §6.2。
-- [ ] **⑥ 性能锚点**：一轮全树 snapshot（预算 1200）在参考机的耗时与
-      payload 尺寸（决定 JSON/base64 是否够用、是否需要 Phase 2 binary 帧）。
+- [x] **① UIA 会话边界**：✅ Phase 1 实施证实——core kind=0 用户令牌
+      spawn 的进程内 UIA 全功能可用（XIAOXIN 真机 + 本地桌面）。
+- [ ] **② 提权窗口边界**：**未测且未实现**——CU_HIGH_INTEGRITY 当前无
+      产生路径（提权窗口 Invoke 失败回 CU_INTERNAL 带 hr），Phase 2 补
+      完整性检查后固化。
+- [ ] **③ 锁屏行为**：未测（Phase 2 随截图路径一并验证）。
+- [ ] **④ PrintWindow 路径**：未测（MVP 无截图，Phase 2 补）。
+- [x] **⑤ 选型终审**：✅ 终审为 **Go + go-ole**（非 C++/Rust），偏离见
+      §17；本地桌面冒烟（backend_local_test.go）固化回归。
+- [x] **⑥ 性能锚点**：✅ Notepad 全树 46 节点、dev 链路（含公网往返）
+      秒级内；JSON 单帧足够（引擎侧已设 8MiB 帧上限防超限崩溃）。
 
 ## 14. 实施任务分解
 
@@ -385,9 +383,12 @@ src/native/uia/
 
 ## 17. 实施与验收记录（2026-11-13，Phase 1）
 
-分支 `feature/computer-use`（11 commits）。验收环境：dev 栈
-（LABS-DEV docker compose dev overlay）+ XIAOXIN dev agent
-（prod 通道隔离，dev-topology.md 闭环）。spec §16 全项通过：
+分支 `feature/computer-use`（Phase 1 计 13 commits，审查轮另有修复
+commits）。验收环境：dev 栈（LABS-DEV docker compose dev overlay）+
+XIAOXIN dev agent（prod 通道隔离，dev-topology.md 闭环）。spec §16 的
+**1-4 项**真机/集成验证通过（下表）；**5（升级链六进制同源）与 6（CI
+六矩阵绿）待分支合并后由发布流程/CI 兑现**——初稿"全项通过"言过其实，
+审查轮降格更正：
 
 | # | 验收项 | 结果 |
 |---|---|---|
@@ -415,7 +416,17 @@ src/native/uia/
   本地 cargo/hwcodec 构建失败待查。
 
 **Phase 0 问题回答（由本次实施顺带证实）**：① 用户令牌会话内 UIA
-全功能可用；② UIA 全树/操作在 XIAOXIN/本地桌面稳定（修掉调用约定
-bug 后）；③ PrintWindow/锁屏边界未测（MVP 无截图，Phase 2 补）；
-⑤ Go+go-ole 选型终审通过；⑥ Notepad 全树 46 节点，dev 链路（含
-公网往返）单次 snapshot 秒级内完成。
+全功能可用；②（原表述有误，审查轮更正）**提权窗口边界未测**，见
+§13②；"全树/操作稳定"仅指普通权限窗口；③ PrintWindow/锁屏边界未测
+（MVP 无截图，Phase 2 补）；⑤ Go+go-ole 选型终审通过；⑥ Notepad
+全树 46 节点，dev 链路（含公网往返）单次 snapshot 秒级内完成。
+
+**审查轮（2026-11-13 同日，四代理并行只读审查 → 逐项修复）**：
+必修 11 项全部落地为独立 commits——入库构建产物清除、WM_SETTEXT
+跨进程 PostMessage 缺陷（改 SendMessageTimeout）、click 缺
+ScreenToClient、DPI 感知声明缺失、COM 线程锁提前、快照预算全局化 +
+帧上限防 panic、core 停机清 g_tools（防引擎孤儿）、janitor 漏扫 CU、
+CLI --json/--budget/--global-input 补齐 + CU_ERROR 终态退出码契约、
+xnc.iss 杀进程清单补 xnc-uia、CI 接入 uiahost 测试 + 本地探针
+opt-in 门。P3 项（拒绝码命名、g_tools/g_shells 合并、native 侧测试
+seam 注入）留 Phase 2。
