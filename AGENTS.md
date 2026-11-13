@@ -60,7 +60,10 @@ XNC = Windows 节点远程管理平台：Go server（xnc.app）+ Windows agent
 `go.work` 串联）：`src/proto`（协议）· `src/server`（控制面，
 chi + sqlc + 真 PG 测试）· `src/agent`（节点侧，Windows 服务；`display` 子包
 = IDD 虚拟显示器控制编排）· `src/cli` · `src/shellhost`
-（ConPTY 宿主）· `src/mockagent`（负载/一致性测试用，**保留勿删**）· `src/shellsmoke` ·
+（ConPTY 宿主）· `src/uiahost`
+（xnc-uia：computer-use 的 UIA 语义面引擎，2026-11-13，Go+go-ole 手工
+UIA COM 虚表，经 core START_TOOL 在用户会话内拉起，见
+docs/superpowers/specs/2026-11-13-native-computer-use-design.md）· `src/mockagent`（负载/一致性测试用，**保留勿删**）· `src/shellsmoke` ·
 `src/rtv`（RTV 中继数据面库：Hub 扇出/票据/仲裁/三腿，server 内嵌与外置中继共用）·
 `src/relay`（外置中继二进制 xnc-relay）·
 `src/tools/{desktopreport,rtvload,nalcheck}`（桌面报告/RTV 合成查看器/码流
@@ -83,7 +86,8 @@ vendored RustDeskIddDriver + 微软 IddSample 基底，MS-PL；控制侧在
    （binding.json/identity.json/core-secret.hex/update-pending.json/
    staging\ /installer-cache\ /tmp\（会话临时脚本）/ logs\（全部运行
    日志：agent-service.log、xnc-core-service.log、xnc-host.log、
-   xnc-shell.log，均 8MB×3 份大小轮转，2026-09-15 规范））；用户会话在
+   xnc-shell.log、xnc-uia.log（computer-use 引擎，2026-11-13），
+   均 8MB×3 份大小轮转，2026-09-15 规范））；用户会话在
    `~/.xnc/`。用户 JWT 永不落 ProgramData。
 4. **环境来源**：core 用用户 token 拉起的子进程必须携带 token 派生的用户环境
    （CreateEnvironmentBlock）；子进程读 `XNC_*` 调试旋钮走注册表环境，服务
@@ -281,6 +285,12 @@ vcpkg 无基线锁定，ffmpeg 头漂移（FF_PROFILE_* 枚举缺定义）编译
   同一 Dockerfile，构建前临时清掉即可；CI 远端构建不受影响）。
 - CI publish.yml 的 vcpkg 无基线锁定：ffmpeg 头漂移（FF_PROFILE_* 枚举
   缺失）致 host 编译失败——安装器发布暂走本地构建直传。
+- **本地 installer 构建在 cargo/hwcodec 阶段失败（2026-11-13 实测）**：
+  cc-rs 调 cl.exe 编译 third_party/hwcodec 的 win.cpp 静默 exit 2（无
+  stderr；VCVARS/SDK 环境疑点，CI 缓存路径不受影响）。修复前本地六进制
+  全量构建不可用——逐二进制构建（Go 四件套 + core build.bat 正常，host
+  走缓存）仍可行。另：build.ps1/xnc.iss 现带 UTF-8 BOM（PS5.1 中文
+  注释按 GBK 误读会吞花括号，2026-11-13 实测）。
 - 阿里云安全组（主站）未放行 UDP443：仅影响内嵌/开发形态的 WT 腿
   （compose `XNC_RTV_WT_PORT` 过渡 14433/udp）；relay-only 生产形态主站
   不跑媒体腿，媒体在 relay 主机（r1/r2 已放行 UDP443/4433）。
@@ -312,7 +322,8 @@ vcpkg 无基线锁定，ffmpeg 头漂移（FF_PROFILE_* 枚举缺定义）编译
 - **Linux 已进 stable 正式发布（2026-10-12，0.10.40 双平台四制品）**：
   `curl -L https://xnc.app/install.sh | sudo bash` 真机全链验证。当日
   连发三版的教训（勿重蹈）：0.10.38 的 tarball 内 install.sh 被 git
-  autocrlf 写成 CRLF（`#!/bin/sh` ENOENT）→ .gitattributes eol=lf +
+  autocrlf 写成 CRLF（`#!/bin/sh
+` ENOENT）→ .gitattributes eol=lf +
   build-linux.ps1 打包清洗；0.10.39 的前置校验用 `-x` 且直接执行 payload
   探版本，bsdtar 的 0644 过不去 → 改 `-f` + 探测前 chmod。**手工流程先
   chmod 的测试习惯掩盖了这两层**——发布前必须用裸路径（解压即 sh
