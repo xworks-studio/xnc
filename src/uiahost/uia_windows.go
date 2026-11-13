@@ -333,7 +333,11 @@ func (b *uiaBackend) walk(app proto.CuApp, budget int, reg refRegister) (*proto.
 			el.release() // readElement 内部失败不负责释放
 			return nil
 		}
-		node.Ref = reg(el, rid, phys, app.Hwnd)
+		regHwnd := app.Hwnd
+		if _, eh, herr := el.hwnd(); herr == nil {
+			regHwnd = uint64(eh) // 元素自身 hwnd(与 verify 同源;无 HWND 的纯 UIA 元素回落窗口级)
+		}
+		node.Ref = reg(el, rid, phys, regHwnd)
 		// 子树:FirstChild + NextSibling 迭代;next 先取(见函数头)。
 		var childRaw *ole.IUnknown
 		if hr, _, _ := syscall.SyscallN(b.walker.pvt().Slot4,
@@ -475,6 +479,9 @@ func (b *uiaBackend) act(h any, cached cuRefEntry, a proto.CuAct, globalAllowed 
 
 func (b *uiaBackend) click(el *uiaElement, a proto.CuAct) proto.CuResult {
 	clicks := a.Clicks
+	if clicks == 0 {
+		clicks = 1 // 缺省单击
+	}
 	if clicks < 1 || clicks > 3 {
 		return proto.CuResult{Ok: false, Code: proto.CuCodeBadRequest, Detail: "clicks must be 1..3"}
 	}
