@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/go-ole/go-ole"
@@ -459,9 +460,9 @@ func (b *uiaBackend) act(h any, cached cuRefEntry, a proto.CuAct, globalAllowed 
 	}
 	switch a.Action {
 	case "click":
-		return b.click(el, a)
+		return b.click(el, a, globalAllowed)
 	case "type_text":
-		return b.typeText(el, a)
+		return b.typeText(el, a, globalAllowed)
 	case "press_key":
 		return b.pressKey(el, a, globalAllowed)
 	default:
@@ -469,13 +470,31 @@ func (b *uiaBackend) act(h any, cached cuRefEntry, a proto.CuAct, globalAllowed 
 	}
 }
 
-func (b *uiaBackend) click(el *uiaElement, a proto.CuAct) proto.CuResult {
+func (b *uiaBackend) click(el *uiaElement, a proto.CuAct, globalAllowed bool) proto.CuResult {
 	clicks := a.Clicks
 	if clicks == 0 {
 		clicks = 1 // 缺省单击
 	}
 	if clicks < 1 || clicks > 3 {
 		return proto.CuResult{Ok: false, Code: proto.CuCodeBadRequest, Detail: "clicks must be 1..3"}
+	}
+	// 阶梯 0(显式 method=global):真实鼠标点击——自绘 UI(消息/Invoke
+	// 不生效或不给键盘焦点)的唯一可靠路径;物理屏幕坐标(进程已声明
+	// Per-Monitor V2 DPI 感知,rect 即物理像素)。
+	if a.Method == "global" {
+		if !globalAllowed {
+			return proto.CuResult{Ok: false, Code: proto.CuCodeGlobalDisabled,
+				Detail: "real input requires session globalInput=true AND node XNC_CU_GLOBAL_INPUT=1"}
+		}
+		rect, rerr := el.rect()
+		if rerr != nil {
+			return proto.CuResult{Ok: false, Code: proto.CuCodeInternal, Detail: rerr.Error()}
+		}
+		if err := sendInputMouseClick(
+			(rect[0]+rect[2])/2, (rect[1]+rect[3])/2, clicks); err != nil {
+			return proto.CuResult{Ok: false, Code: proto.CuCodeInternal, Detail: err.Error()}
+		}
+		return proto.CuResult{Ok: true, Detail: "clicked via SendInput mouse"}
 	}
 	// 阶梯 1:UIA Invoke(语义激活,非侵入)。Invoke 存在但失败 = 元素
 	// 状态问题(禁用等),坐标绕过反而危险,不降级。
@@ -510,7 +529,7 @@ func (b *uiaBackend) click(el *uiaElement, a proto.CuAct) proto.CuResult {
 	return proto.CuResult{Ok: true, Detail: "clicked via window message"}
 }
 
-func (b *uiaBackend) typeText(el *uiaElement, a proto.CuAct) proto.CuResult {
+func (b *uiaBackend) typeText(el *uiaElement, a proto.CuAct, globalAllowed bool) proto.CuResult {
 	if a.Text == "" {
 		return proto.CuResult{Ok: false, Code: proto.CuCodeBadRequest, Detail: "text required"}
 	}
@@ -518,6 +537,21 @@ func (b *uiaBackend) typeText(el *uiaElement, a proto.CuAct) proto.CuResult {
 	if pw, err := el.boolProp(el.evt().get_CurrentIsPassword, "CurrentIsPassword"); err == nil && pw {
 		return proto.CuResult{Ok: false, Code: proto.CuCodePasswordField,
 			Detail: "password field input refused"}
+	}
+	// 阶梯 0(显式 method=global):真实键入 VK_PACKET——自绘 UI 的唯一
+	// 可靠路径;须双门禁(会话 globalInput ∧ 机器 XNC_CU_GLOBAL_INPUT)。
+	if a.Method == "global" {
+		if !globalAllowed {
+			return proto.CuResult{Ok: false, Code: proto.CuCodeGlobalDisabled,
+				Detail: "real input requires session globalInput=true AND node XNC_CU_GLOBAL_INPUT=1"}
+		}
+		if hr, _, _ := syscall.SyscallN(el.evt().SetFocus, uintptr(unsafe.Pointer(el.unk))); hr != 0 {
+			return proto.CuResult{Ok: false, Code: proto.CuCodeInternal, Detail: fmt.Sprintf("SetFocus hr=0x%08x", hr)}
+		}
+		if err := sendInputUnicode(a.Text); err != nil {
+			return proto.CuResult{Ok: false, Code: proto.CuCodeInternal, Detail: err.Error()}
+		}
+		return proto.CuResult{Ok: true, Detail: "typed via SendInput VK_PACKET"}
 	}
 	// 阶梯 1:Value Pattern SetValue。
 	if punk, err := el.currentPattern(uiaPatternValue); err == nil {
@@ -544,6 +578,122 @@ func (b *uiaBackend) typeText(el *uiaElement, a proto.CuAct) proto.CuResult {
 	_, _, _ = procSendMessageTimeoutW.Call(hwnd, uintptr(wmSetText), 0,
 		uintptr(unsafe.Pointer(p)), uintptr(smtoNormal), 2000)
 	return proto.CuResult{Ok: true, Detail: "set via WM_SETTEXT (full replace)"}
+}
+
+// sendInputUnicode KEYEVENTF_UNICODE(VK_PACKET)逐码点真实键入——任意
+// 应用可用(含无障碍面缺失的自绘 UI)且支持非 ASCII(中文);前置:目标已
+// 聚焦(调用方先 SetFocus/click)。\r\n 作为回车键事件发送。
+func sendInputUnicode(text string) error {
+	runes := []rune(text)
+	for i, r := range runes {
+		if r == '\r' {
+			continue // CRLF 的 CR 丢弃,由 LF 走回车
+		}
+		if r == '\n' {
+			if err := sendKey(0x0D, true); err != nil {
+				return err
+			}
+			if err := sendKey(0x0D, false); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := sendUnicodeRune(uint16(r)); err != nil {
+			return fmt.Errorf("rune %d (#%d): %w", r, i, err)
+		}
+	}
+	return nil
+}
+
+// sendInputMouseClick 真实鼠标:绝对移动(0..65535 归一化虚拟屏坐标,
+// 支持负坐标主屏左侧)→ 左键 N 次。移动后小睡让窗口完成焦点切换。
+func sendInputMouseClick(x, y, clicks int) error {
+	const (
+		mouseeventfMove      = 0x0001
+		mouseeventfLeftDown  = 0x0002
+		mouseeventfLeftUp    = 0x0004
+		mouseeventfAbsolute  = 0x8000
+	)
+	vx := int(int32Call(procGetSystemMetrics, 76)) // SM_XVIRTUALSCREEN
+	vy := int(int32Call(procGetSystemMetrics, 77)) // SM_YVIRTUALSCREEN
+	cx := int(int32Call(procGetSystemMetrics, 78)) // SM_CXVIRTUALSCREEN
+	cy := int(int32Call(procGetSystemMetrics, 79)) // SM_CYVIRTUALSCREEN
+	if cx <= 0 || cy <= 0 {
+		return errors.New("virtual screen metrics unavailable")
+	}
+	nx := (x-vx)*65535/(cx-1)
+	ny := (y-vy)*65535/(cy-1)
+	if nx < 0 { nx = 0 }
+	if ny < 0 { ny = 0 }
+	if nx > 65535 { nx = 65535 }
+	if ny > 65535 { ny = 65535 }
+	move := tagMouseInput{Type: 0, Mi: mouseInput{Dx: int32(nx), Dy: int32(ny), DwFlags: mouseeventfMove | mouseeventfAbsolute}}
+	if err := sendOneMouse(move); err != nil {
+		return err
+	}
+	time.Sleep(120 * time.Millisecond)
+	for i := 0; i < clicks; i++ {
+		if err := sendOneMouse(tagMouseInput{Type: 0, Mi: mouseInput{DwFlags: mouseeventfLeftDown}}); err != nil {
+			return err
+		}
+		time.Sleep(40 * time.Millisecond)
+		if err := sendOneMouse(tagMouseInput{Type: 0, Mi: mouseInput{DwFlags: mouseeventfLeftUp}}); err != nil {
+			return err
+		}
+		if i < clicks-1 {
+			time.Sleep(80 * time.Millisecond)
+		}
+	}
+	return nil
+}
+
+// mouseInput/MOUSEINPUT:dx,dy(绝对归一化坐标),flags;尾部时间/额外
+// 信息字段对点击无意义但结构尺寸必须对齐(MOUSEINPUT 28B,union 按
+// 最大成员 MOUSEINPUT 计,INPUT 总 40B 对齐)。
+type mouseInput struct {
+	Dx, Dy         int32
+	MouseData      uint32
+	DwFlags        uint32
+	Time           uint32
+	DwExtraInfo    uintptr
+}
+
+type tagMouseInput struct {
+	Type uint32
+	_    [4]byte // INPUT 联合体 8 字节对齐垫层
+	Mi   mouseInput
+}
+
+func int32Call(p *syscall.LazyProc, index int) int32 {
+	r, _, _ := p.Call(uintptr(index))
+	return int32(r)
+}
+
+var procGetSystemMetrics = user32.NewProc("GetSystemMetrics")
+
+func sendOneMouse(in tagMouseInput) error {
+	if n, _, err := procSendInput.Call(1, uintptr(unsafe.Pointer(&in)), unsafe.Sizeof(in)); n == 0 {
+		return fmt.Errorf("SendInput blocked: %v", err)
+	}
+	return nil
+}
+
+// sendUnicodeRune VK_PACKET down/up(SendInput,KEYEVENTF_UNICODE)。
+func sendUnicodeRune(u uint16) error {
+	const keyeventfUnicode = 0x0004
+	for _, down := range []bool{true, false} {
+		flags := uint32(keyeventfUnicode)
+		if !down {
+			flags |= keyeventfKeyup
+		}
+		in := tagInput{Type: 1 /*INPUT_KEYBOARD*/, Ki: keyboardInput{
+			WVk: 0, WScan: u, DwFlags: flags,
+		}}
+		if n, _, err := procSendInput.Call(1, uintptr(unsafe.Pointer(&in)), unsafe.Sizeof(in)); n == 0 {
+			return fmt.Errorf("SendInput blocked: %v", err)
+		}
+	}
+	return nil
 }
 
 func (b *uiaBackend) pressKey(el *uiaElement, a proto.CuAct, globalAllowed bool) proto.CuResult {
