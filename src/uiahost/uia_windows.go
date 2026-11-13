@@ -81,29 +81,75 @@ const (
 
 type uiaAutomation struct{ unk *ole.IUnknown }
 
-func (v *uiaAutomation) call(slot int, args ...uintptr) uintptr {
-	vt := *(*uintptr)(unsafe.Pointer(v.unk)) // IUnknown.lpVtable
-	fn := *(*uintptr)(unsafe.Pointer(vt + uintptr(slot)*unsafe.Sizeof(uintptr(0))))
-	args2 := append([]uintptr{uintptr(unsafe.Pointer(v.unk))}, args...)
-	r, _, _ := syscall.SyscallN(fn, args2...)
-	return r
-}
+// ---- 类型化虚表 + 内联调用(槽位 = UIAutomationClient.h 声明顺序;
+// 指针参数一律在 SyscallN 表达式内联转换——syscall pointer 规则) ----
+
 
 type uiaElement struct{ unk *ole.IUnknown }
 
-func (v *uiaElement) call(slot int, args ...uintptr) uintptr {
-	vt := *(*uintptr)(unsafe.Pointer(v.unk))
-	fn := *(*uintptr)(unsafe.Pointer(vt + uintptr(slot)*unsafe.Sizeof(uintptr(0))))
-	args2 := append([]uintptr{uintptr(unsafe.Pointer(v.unk))}, args...)
-	r, _, _ := syscall.SyscallN(fn, args2...)
-	return r
+type uiaAutomationVtbl struct {
+	QI, AddRef, Release                                 uintptr // 0-2
+	CompareElements, CompareRuntimeIds                  uintptr // 3-4
+	GetRootElement, ElementFromHandle                   uintptr // 5-6
+	ElementFromPoint, GetFocusedElement                 uintptr // 7-8
+	GetRootElementBuildCache, ElementFromHandleBuildCache uintptr // 9-10
+	ElementFromPointBuildCache, GetFocusedElementBuildCache uintptr // 11-12
+	CreateTreeWalker, GetControlViewWalker              uintptr // 13-14
+	_                                                   [26]uintptr // 15-40(未用)
 }
 
-func (v *uiaElement) release() { v.call(2) } // IUnknown.Release
+type elementVtbl struct {
+	QI, AddRef, Release                    uintptr // 0-2
+	SetFocus                               uintptr // 3
+	GetRuntimeId                           uintptr // 4
+	FindFirst, FindAll                     uintptr // 5-6
+	FindFirstBuildCache, FindAllBuildCache uintptr // 7-8
+	BuildUpdatedCache                      uintptr // 9
+	GetCurrentPropertyValue, GetCurrentPropertyValueEx uintptr // 10-11
+	GetCachedPropertyValue, GetCachedPropertyValueEx uintptr // 12-13
+	GetCurrentPatternAs, GetCachedPatternAs           uintptr // 14-15
+	GetCurrentPattern, GetCachedPattern               uintptr // 16-17
+	GetCachedParent, GetCachedChildren                uintptr // 18-19
+	get_CurrentProcessId                               uintptr // 20
+	get_CurrentControlType                              uintptr // 21
+	get_CurrentLocalizedControlType                     uintptr // 22
+	get_CurrentName                                     uintptr // 23
+	get_CurrentAcceleratorKey, get_CurrentAccessKey    uintptr // 24-25
+	get_CurrentHasKeyboardFocus, get_CurrentIsKeyboardFocusable uintptr // 26-27
+	get_CurrentIsEnabled                                uintptr // 28
+	get_CurrentAutomationId                             uintptr // 29
+	get_CurrentClassName                                uintptr // 30
+	get_CurrentHelpText, get_CurrentCulture             uintptr // 31-32
+	get_CurrentIsControlElement, get_CurrentIsContentElement uintptr // 33-34
+	get_CurrentIsPassword                               uintptr // 35
+	get_CurrentNativeWindowHandle                       uintptr // 36
+	get_CurrentItemType, get_CurrentIsOffscreen        uintptr // 37-38
+	get_CurrentOrientation, get_CurrentFrameworkId     uintptr // 39-40
+	get_CurrentIsRequiredForForm, get_CurrentItemStatus uintptr // 41-42
+	get_CurrentBoundingRectangle                        uintptr // 43
+}
 
-func (v *uiaElement) strProp(slot int, what string) (string, error) {
+// walkerVtbl 亦用作 pattern 虚表解释(Invoke/SetValue 都在槽 3,
+// CurrentValue 在槽 4——最小解释,避免再造三个单方法结构)。
+type walkerVtbl struct {
+	QI, AddRef, Release       uintptr // 0-2
+	Slot3                     uintptr // 3(walker=GetParentElement / Invoke=Invoke / Value=SetValue)
+	Slot4                     uintptr // 4(walker=GetFirstChildElement / Value=CurrentValue)
+	Slot5, Slot6              uintptr // 5/6(walker=GetLastChild/GetNextSibling)
+}
+
+func (v *uiaAutomation) vt() *uiaAutomationVtbl { return (*uiaAutomationVtbl)(unsafe.Pointer(v.unk.RawVTable)) }
+func (v *uiaElement) evt() *elementVtbl         { return (*elementVtbl)(unsafe.Pointer(v.unk.RawVTable)) }
+func (v *uiaElement) pvt() *walkerVtbl          { return (*walkerVtbl)(unsafe.Pointer(v.unk.RawVTable)) }
+
+func (v *uiaElement) release() {
+	_, _, _ = syscall.SyscallN(v.evt().Release, uintptr(unsafe.Pointer(v.unk)))
+}
+
+func (v *uiaElement) strProp(fn uintptr, what string) (string, error) {
 	var b *uint16
-	if hr := v.call(slot, uintptr(unsafe.Pointer(&b))); hr != 0 {
+	hr, _, _ := syscall.SyscallN(fn, uintptr(unsafe.Pointer(v.unk)), uintptr(unsafe.Pointer(&b)))
+	if hr != 0 {
 		return "", fmt.Errorf("%s hr=0x%08x", what, hr)
 	}
 	if b == nil {
@@ -113,17 +159,19 @@ func (v *uiaElement) strProp(slot int, what string) (string, error) {
 	return bstrToString(b), nil
 }
 
-func (v *uiaElement) i32Prop(slot int, what string) (int32, error) {
+func (v *uiaElement) i32Prop(fn uintptr, what string) (int32, error) {
 	var n int32
-	if hr := v.call(slot, uintptr(unsafe.Pointer(&n))); hr != 0 {
+	hr, _, _ := syscall.SyscallN(fn, uintptr(unsafe.Pointer(v.unk)), uintptr(unsafe.Pointer(&n)))
+	if hr != 0 {
 		return 0, fmt.Errorf("%s hr=0x%08x", what, hr)
 	}
 	return n, nil
 }
 
-func (v *uiaElement) boolProp(slot int, what string) (bool, error) {
+func (v *uiaElement) boolProp(fn uintptr, what string) (bool, error) {
 	var b int32 // BOOL
-	if hr := v.call(slot, uintptr(unsafe.Pointer(&b))); hr != 0 {
+	hr, _, _ := syscall.SyscallN(fn, uintptr(unsafe.Pointer(v.unk)), uintptr(unsafe.Pointer(&b)))
+	if hr != 0 {
 		return false, fmt.Errorf("%s hr=0x%08x", what, hr)
 	}
 	return b != 0, nil
@@ -131,7 +179,8 @@ func (v *uiaElement) boolProp(slot int, what string) (bool, error) {
 
 func (v *uiaElement) rect() ([4]int, error) {
 	var r struct{ L, T, R, B int32 } // tagRECT(物理像素)
-	if hr := v.call(vtElementBoundingRect, uintptr(unsafe.Pointer(&r))); hr != 0 {
+	hr, _, _ := syscall.SyscallN(v.evt().get_CurrentBoundingRectangle, uintptr(unsafe.Pointer(v.unk)), uintptr(unsafe.Pointer(&r)))
+	if hr != 0 {
 		return [4]int{}, fmt.Errorf("CurrentBoundingRectangle hr=0x%08x", hr)
 	}
 	return [4]int{int(r.L), int(r.T), int(r.R), int(r.B)}, nil
@@ -139,7 +188,8 @@ func (v *uiaElement) rect() ([4]int, error) {
 
 func (v *uiaElement) runtimeId() (string, error) {
 	var sa unsafe.Pointer // SAFEARRAY*(VT_I4)
-	if hr := v.call(vtElementGetRuntimeId, uintptr(unsafe.Pointer(&sa))); hr != 0 {
+	hr, _, _ := syscall.SyscallN(v.evt().GetRuntimeId, uintptr(unsafe.Pointer(v.unk)), uintptr(unsafe.Pointer(&sa)))
+	if hr != 0 {
 		return "", fmt.Errorf("GetRuntimeId hr=0x%08x", hr)
 	}
 	return safeArrayIntString(sa)
@@ -147,7 +197,8 @@ func (v *uiaElement) runtimeId() (string, error) {
 
 func (v *uiaElement) hwnd() (uint64, uintptr, error) {
 	var h uintptr
-	if hr := v.call(vtElementNativeHwnd, uintptr(unsafe.Pointer(&h))); hr != 0 {
+	hr, _, _ := syscall.SyscallN(v.evt().get_CurrentNativeWindowHandle, uintptr(unsafe.Pointer(v.unk)), uintptr(unsafe.Pointer(&h)))
+	if hr != 0 {
 		return 0, 0, fmt.Errorf("CurrentNativeWindowHandle hr=0x%08x", hr)
 	}
 	return uint64(h), h, nil
@@ -157,7 +208,8 @@ func (v *uiaElement) hwnd() (uint64, uintptr, error) {
 // 不支持/失败统一 error(调用方按阶梯降级)。
 func (v *uiaElement) currentPattern(patternId int32) (*uiaElement, error) {
 	var punk *ole.IUnknown
-	if hr := v.call(vtElementGetCurrentPat, uintptr(patternId), uintptr(unsafe.Pointer(&punk))); hr != 0 {
+	hr, _, _ := syscall.SyscallN(v.evt().GetCurrentPattern, uintptr(unsafe.Pointer(v.unk)), uintptr(patternId), uintptr(unsafe.Pointer(&punk)))
+	if hr != 0 {
 		return nil, fmt.Errorf("GetCurrentPattern(%d) hr=0x%08x", patternId, hr)
 	}
 	if punk == nil {
@@ -179,20 +231,17 @@ func newBackend() (backend, error) {
 	if err := ole.CoInitializeEx(0, ole.COINIT_APARTMENTTHREADED); err != nil {
 		return nil, fmt.Errorf("CoInitializeEx: %w", err)
 	}
-	var unk *ole.IUnknown
-	hr, _, _ := syscall.SyscallN(procCoCreateInstance.Addr(),
-		uintptr(unsafe.Pointer(clsidCUIAutomation)), 0,
-		ole.CLSCTX_INPROC_SERVER|ole.CLSCTX_LOCAL_SERVER|ole.CLSCTX_REMOTE_SERVER,
-		uintptr(unsafe.Pointer(iidIUIAutomation)), uintptr(unsafe.Pointer(&unk)))
-	if hr != 0 {
-		return nil, fmt.Errorf("CoCreateInstance(CUIAutomation) hr=0x%08x", hr)
+	unk, cerr := ole.CreateInstance(clsidCUIAutomation, iidIUIAutomation)
+	if cerr != nil {
+		return nil, fmt.Errorf("CreateInstance(CUIAutomation): %w", cerr)
 	}
 	b := &uiaAutomation{unk: unk}
-	var walker *uiaElement
-	if hr := b.call(14, uintptr(unsafe.Pointer(&walker))); hr != 0 { // get_ControlViewWalker
+	var walkerRaw *ole.IUnknown
+	if hr, _, _ := syscall.SyscallN(b.vt().GetControlViewWalker, uintptr(unsafe.Pointer(unk)), uintptr(unsafe.Pointer(&walkerRaw))); hr != 0 {
 		unk.Release()
 		return nil, fmt.Errorf("get_ControlViewWalker hr=0x%08x", hr)
 	}
+	walker := &uiaElement{unk: walkerRaw}
 	return &uiaBackend{uia: b, walker: walker}, nil
 }
 
@@ -262,10 +311,12 @@ const maxTreeDepth = 64
 // 失败的在原位释放。兄弟迭代先取 next 再消费 child(截断路径会释放
 // child,先消费会 use-after-free)。
 func (b *uiaBackend) walk(app proto.CuApp, budget int, reg refRegister) (*proto.CuElement, bool, error) {
-	var root *uiaElement
-	if hr := b.uia.call(6, uintptr(app.Hwnd), uintptr(unsafe.Pointer(&root))); hr != 0 { // ElementFromHandle
+	var rootRaw *ole.IUnknown
+	if hr, _, _ := syscall.SyscallN(b.uia.vt().ElementFromHandle,
+		uintptr(unsafe.Pointer(b.uia.unk)), uintptr(app.Hwnd), uintptr(unsafe.Pointer(&rootRaw))); hr != 0 {
 		return nil, false, fmt.Errorf("ElementFromHandle hr=0x%08x", hr)
 	}
+	root := &uiaElement{unk: rootRaw}
 	truncated := false
 	used := 0
 
@@ -284,19 +335,22 @@ func (b *uiaBackend) walk(app proto.CuApp, budget int, reg refRegister) (*proto.
 		}
 		node.Ref = reg(el, rid, phys, app.Hwnd)
 		// 子树:FirstChild + NextSibling 迭代;next 先取(见函数头)。
-		var child *uiaElement
-		if hr := b.walker.call(vtWalkerFirstChild, uintptr(unsafe.Pointer(el)), uintptr(unsafe.Pointer(&child))); hr == 0 && child != nil {
-			for child != nil {
-				var next *uiaElement
-				nhr := b.walker.call(vtWalkerNextSibling, uintptr(unsafe.Pointer(child)), uintptr(unsafe.Pointer(&next)))
+		var childRaw *ole.IUnknown
+		if hr, _, _ := syscall.SyscallN(b.walker.pvt().Slot4,
+			uintptr(unsafe.Pointer(b.walker.unk)), uintptr(unsafe.Pointer(el.unk)), uintptr(unsafe.Pointer(&childRaw))); hr == 0 && childRaw != nil {
+			for childRaw != nil {
+				var nextRaw *ole.IUnknown
+				nhr, _, _ := syscall.SyscallN(b.walker.pvt().Slot6,
+					uintptr(unsafe.Pointer(b.walker.unk)), uintptr(unsafe.Pointer(childRaw)), uintptr(unsafe.Pointer(&nextRaw)))
+				child := &uiaElement{unk: childRaw}
 				c := build(child, depth+1)
 				if c != nil {
 					node.Children = append(node.Children, c)
 				}
-				if nhr != 0 || next == nil {
+				if nhr != 0 || nextRaw == nil {
 					break
 				}
-				child = next
+				childRaw = nextRaw
 			}
 		}
 		return &node.CuElement
@@ -324,10 +378,10 @@ func (b *uiaBackend) readElement(el *uiaElement) (*cuNode, string, [4]int, bool)
 	if err != nil {
 		return nil, "", [4]int{}, false
 	}
-	ct, _ := el.i32Prop(vtElementCtrlType, "CurrentControlType")
-	name, _ := el.strProp(vtElementName, "CurrentName")
-	enabled, _ := el.boolProp(vtElementIsEnabled, "CurrentIsEnabled")
-	password, _ := el.boolProp(vtElementIsPassword, "CurrentIsPassword")
+	ct, _ := el.i32Prop(el.evt().get_CurrentControlType, "CurrentControlType")
+	name, _ := el.strProp(el.evt().get_CurrentName, "CurrentName")
+	enabled, _ := el.boolProp(el.evt().get_CurrentIsEnabled, "CurrentIsEnabled")
+	password, _ := el.boolProp(el.evt().get_CurrentIsPassword, "CurrentIsPassword")
 	_, hwndRaw, _ := el.hwnd()
 
 	node := &cuNode{rid: rid, phys: phys}
@@ -362,9 +416,7 @@ func (b *uiaBackend) readElement(el *uiaElement) (*cuNode, string, [4]int, bool)
 // valuePatternCurrent ValuePattern::get_CurrentValue(槽 4)。
 func valuePatternCurrent(punk *uiaElement) (string, error) {
 	var b *uint16
-	vt := *(*uintptr)(unsafe.Pointer(punk.unk))
-	fn := *(*uintptr)(unsafe.Pointer(vt + vtPatternCurrentValue*unsafe.Sizeof(uintptr(0))))
-	if hr, _, _ := syscall.SyscallN(fn, uintptr(unsafe.Pointer(punk.unk)), uintptr(unsafe.Pointer(&b))); hr != 0 {
+	if hr, _, _ := syscall.SyscallN(punk.pvt().Slot4, uintptr(unsafe.Pointer(punk.unk)), uintptr(unsafe.Pointer(&b))); hr != 0 {
 		return "", fmt.Errorf("CurrentValue hr=0x%08x", hr)
 	}
 	if b == nil {
@@ -460,7 +512,7 @@ func (b *uiaBackend) typeText(el *uiaElement, a proto.CuAct) proto.CuResult {
 		return proto.CuResult{Ok: false, Code: proto.CuCodeBadRequest, Detail: "text required"}
 	}
 	// 密码红线:重读现值,不信任快照缓存。
-	if pw, err := el.boolProp(vtElementIsPassword, "CurrentIsPassword"); err == nil && pw {
+	if pw, err := el.boolProp(el.evt().get_CurrentIsPassword, "CurrentIsPassword"); err == nil && pw {
 		return proto.CuResult{Ok: false, Code: proto.CuCodePasswordField,
 			Detail: "password field input refused"}
 	}
@@ -529,9 +581,7 @@ func (b *uiaBackend) pressKey(el *uiaElement, a proto.CuAct, globalAllowed bool)
 
 // invokePattern InvokePattern::Invoke(槽 3)。
 func invokePattern(punk *uiaElement) error {
-	vt := *(*uintptr)(unsafe.Pointer(punk.unk))
-	fn := *(*uintptr)(unsafe.Pointer(vt + vtPatternInvoke*unsafe.Sizeof(uintptr(0))))
-	if hr, _, _ := syscall.SyscallN(fn, uintptr(unsafe.Pointer(punk.unk))); hr != 0 {
+	if hr, _, _ := syscall.SyscallN(punk.pvt().Slot3, uintptr(unsafe.Pointer(punk.unk))); hr != 0 {
 		return fmt.Errorf("Invoke hr=0x%08x", hr)
 	}
 	return nil
@@ -544,9 +594,7 @@ func valuePatternSetValue(punk *uiaElement, s string) error {
 		return errors.New("SysAllocString failed")
 	}
 	defer sysFreeString(b)
-	vt := *(*uintptr)(unsafe.Pointer(punk.unk))
-	fn := *(*uintptr)(unsafe.Pointer(vt + vtPatternSetValue*unsafe.Sizeof(uintptr(0))))
-	if hr, _, _ := syscall.SyscallN(fn, uintptr(unsafe.Pointer(punk.unk)), uintptr(unsafe.Pointer(b))); hr != 0 {
+	if hr, _, _ := syscall.SyscallN(punk.pvt().Slot3, uintptr(unsafe.Pointer(punk.unk)), uintptr(unsafe.Pointer(b))); hr != 0 {
 		return fmt.Errorf("SetValue hr=0x%08x", hr)
 	}
 	return nil
