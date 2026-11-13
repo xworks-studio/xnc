@@ -15,7 +15,7 @@ const (
 	msgCuConfig   uint16 = 0x0134
 )
 
-// cuFrameMaxBytes 单帧 payload 上限:对齐会话 WS 的 proto.
-// MaxSessionFrameBytes(8MiB)——CU 帧(JSON 树/回读)远小于此,取同值
-// 保持链路各跳一致。
+// cuFrameMaxBytes 单帧 payload 硬上限:超限的 CU_TREE 在 dispatchFrame
+// 降级为 CU_BAD_REQUEST(ipc.Frame.Encode 对 >9MiB 是 panic,不能触达)。
+// 取 proto.MaxSessionFrameBytes(8MiB)保持链路各跳一致。
 const cuFrameMaxBytes = 8 << 20

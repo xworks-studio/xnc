@@ -75,6 +75,7 @@ func serveConn(conn net.Conn, secret []byte, b backend, backendErr error) error 
 	}
 	globalOK := cfg.GlobalInput && globalInputEnvEnabled()
 	eng := newEngine(slog.Default(), b, backendErr, cfg.Budget, globalOK)
+	defer eng.close() // 释放本连接全部注册的 COM 元素引用
 	slog.Info("uiahost: session start", "budget", eng.budget, "globalInput", globalOK)
 
 	for {
@@ -106,6 +107,16 @@ func dispatchFrame(conn net.Conn, eng *engine, f *ipc.Frame) (bool, error) {
 	case msgCuRequest:
 		resp := eng.handle(json.RawMessage(f.Payload))
 		var payload json.RawMessage
+		if resp != nil {
+			// 帧上限防线:超限 CU_TREE(如海量窗口 × 重树)会把
+			// ipc.WriteFrame 打进 panic(Frame.Encode 对 >9MiB 直接
+			// panic)——审查 P1。降级为稳定错误而非崩进程。
+			if b, merr := json.Marshal(resp); merr == nil && len(b) > cuFrameMaxBytes {
+				f := errFrameRaw(proto.CuCodeBadRequest,
+					"snapshot exceeds frame budget; lower budget / narrow pid scope")
+				resp = &f
+			}
+		}
 		if resp == nil {
 			// 引擎连错误帧都造不出(payload 异常);诚实断连。
 			payload = mustJSONRaw(errFrameRaw(proto.CuCodeInternal, "engine nil response"))

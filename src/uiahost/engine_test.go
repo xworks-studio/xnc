@@ -28,18 +28,18 @@ func (f *fakeBackend) apps(pid uint32) ([]proto.CuApp, error) {
 	return f.appsResult, f.appsErr
 }
 
-func (f *fakeBackend) walk(app proto.CuApp, budget int, reg refRegister) (*proto.CuElement, bool, error) {
+func (f *fakeBackend) walk(app proto.CuApp, remaining *int, reg refRegister) (*proto.CuElement, bool, error) {
 	root := &proto.CuElement{Role: "Window", Name: app.Title}
 	root.Ref = reg("h:"+app.Title, "1/2", app.Rect, app.Hwnd)
-	used := 1
-	// 造 2 个子节点;budget=1 时应截断不注册第二个。
+	*remaining-- // 根节点同样计入共享额度(与生产 walk 一致)
+	// 造 2 个子节点;额度耗尽时截断不注册。
 	for i := 0; i < 2; i++ {
 		c := &proto.CuElement{Role: "Button", Name: app.Title + "-btn"}
-		if used >= budget {
+		if *remaining <= 0 {
 			return root, true, nil
 		}
 		c.Ref = reg("h:btn", "1/2/3", [4]int{0, 0, 10, 10}, 0)
-		used++
+		*remaining--
 		root.Children = append(root.Children, c)
 	}
 	return root, false, nil

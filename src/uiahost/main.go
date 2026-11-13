@@ -104,7 +104,9 @@ func run() int {
 // 无后续帧——CU 引擎的请求全走命名管道,不经 stdin)。
 func readSecretStdin(br *bufio.Reader) ([]byte, error) {
 	line, err := br.ReadString('\n')
-	if err != nil && line == "" {
+	// 非 EOF 的读错误一律拒绝(对齐 shellhost 语义;只容忍"无换行结尾
+	// 但内容完整"的 EOF 形态)。')
+	if err != nil && err != io.EOF {
 		return nil, fmt.Errorf("secret stdin: %w", err)
 	}
 	// 去可选 \r\n / \n

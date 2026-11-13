@@ -23,9 +23,10 @@ type backend interface {
 	// apps 浅枚举顶层窗口(scope="apps" 与全量快照共用的窗口层)。
 	apps(pid uint32) ([]proto.CuApp, error)
 	// walk 展开单窗口元素树(physical→logical 换算由实现负责);每个
-	// 产出的节点必须经 reg 注册领取 ref(budget 为节点数上限,含根;
-	// 超限截断并置 truncated)。
-	walk(app proto.CuApp, budget int, reg refRegister) (root *proto.CuElement, truncated bool, err error)
+	// 产出的节点必须经 reg 注册领取 ref。remaining 是**快照全局**剩余
+	// 节点额度(spec §5.1:预算按快照计,不按窗口),walk 就地扣减;
+	// 耗尽/读取失败截断并置 truncated。
+	walk(app proto.CuApp, remaining *int, reg refRegister) (root *proto.CuElement, truncated bool, err error)
 	// verify 重读句柄的 RuntimeId 与当前几何(physical px),供失效
 	// 纪律比对。元素消失/不可读 → error(引擎译 CU_STALE_REF)。
 	verify(h any) (rid string, rect [4]int, hwnd uint64, err error)
@@ -68,6 +69,9 @@ type engine struct {
 const defaultBudget = 1200
 
 func newEngine(log *slog.Logger, b backend, initErr error, budget int, globalOK bool) *engine {
+	if log == nil {
+		log = slog.Default() // 防测试注入 nil 后 walk 告警路径 panic
+	}
 	if budget <= 0 {
 		budget = defaultBudget
 	}
@@ -101,8 +105,8 @@ func (e *engine) handle(frame json.RawMessage) *proto.CuFrame {
 	}
 }
 
-// snapshot 换代 ref 表并产出树。scope "apps" = 仅窗口层(ref 不换代:
-// 窗口层句柄同样注册,便于对窗口本体 act,如最小化/焦点类操作)。
+// snapshot 无条件换代 ref 表(任何 scope):apps 形态不展开元素树、
+// CuApp 层不带 ref——旧 ref 一律失效,对窗口本体的操作走全树形态。
 func (e *engine) snapshot(s proto.CuSnapshot) *proto.CuFrame {
 	if e.initErr != nil {
 		return errFrame(proto.CuCodeEngineOffline, e.initErr.Error())
@@ -131,10 +135,13 @@ func (e *engine) snapshot(s proto.CuSnapshot) *proto.CuFrame {
 		scope = "all"
 	}
 	tree := proto.CuTree{Seq: seq, Apps: apps}
+	if tree.Apps == nil {
+		tree.Apps = []proto.CuApp{} // 恒序列化为 [],防 JS 消费端 null 炸
+	}
 	truncated := false
 	if scope == "all" {
 		for i := range tree.Apps {
-			root, trunc, werr := e.backend.walk(tree.Apps[i], budget, e.register)
+			root, trunc, werr := e.backend.walk(tree.Apps[i], &budget, e.register)
 			if werr != nil {
 				// 单窗口失败不毁整张快照:窗口层保留,树缺省。
 				e.log.Warn("cu: walk failed", "pid", tree.Apps[i].Pid, "err", werr)
@@ -152,6 +159,16 @@ func (e *engine) snapshot(s proto.CuSnapshot) *proto.CuFrame {
 		return errFrame(proto.CuCodeInternal, err.Error())
 	}
 	return f
+}
+
+// close 释放全部注册句柄(连接结束调用;跨连接累积 COM 引用审查 P2)。
+func (e *engine) close() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, r := range e.refs {
+		e.backend.dispose(r.handle)
+	}
+	e.refs = map[string]cuRefEntry{}
 }
 
 // register backend 句柄注册(ref 分配器;服务循环串行调用)。

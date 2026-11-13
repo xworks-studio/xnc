@@ -12,3 +12,6 @@ func newBackend() (backend, error) {
 }
 
 func globalInputEnvEnabled() bool { return false }
+
+// setPerMonitorDpiAwareness 非 Windows 桩(main 的调用点跨平台)。
+func setPerMonitorDpiAwareness() {}

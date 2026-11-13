@@ -54,7 +54,8 @@ func TestPasswordRedlineLocal(t *testing.T) {
 	}
 
 	// 快照路径:value redact 断言
-	root, _, werr := b.walk(*probe, 100, func(h any, rid string, rect [4]int, hwnd uint64) string { return "e" })
+	rem := 100
+	root, _, werr := b.walk(*probe, &rem, func(h any, rid string, rect [4]int, hwnd uint64) string { return "e" })
 	if werr != nil || root == nil {
 		t.Fatalf("walk: %v", werr)
 	}

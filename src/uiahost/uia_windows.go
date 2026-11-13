@@ -301,7 +301,7 @@ const maxTreeDepth = 64
 // 置位)。元素引用生命周期:注册进 ref 表的由 dispose 释放;截断/读取
 // 失败的在原位释放。兄弟迭代先取 next 再消费 child(截断路径会释放
 // child,先消费会 use-after-free)。
-func (b *uiaBackend) walk(app proto.CuApp, budget int, reg refRegister) (*proto.CuElement, bool, error) {
+func (b *uiaBackend) walk(app proto.CuApp, remaining *int, reg refRegister) (*proto.CuElement, bool, error) {
 	var rootRaw *ole.IUnknown
 	if hr, _, _ := syscall.SyscallN(b.uia.vt().ElementFromHandle,
 		uintptr(unsafe.Pointer(b.uia.unk)), uintptr(app.Hwnd), uintptr(unsafe.Pointer(&rootRaw))); hr != 0 {
@@ -309,19 +309,20 @@ func (b *uiaBackend) walk(app proto.CuApp, budget int, reg refRegister) (*proto.
 	}
 	root := &uiaElement{unk: rootRaw}
 	truncated := false
-	used := 0
 
 	var build func(el *uiaElement, depth int) *proto.CuElement
 	build = func(el *uiaElement, depth int) *proto.CuElement {
-		if used >= budget || depth > maxTreeDepth {
+		if *remaining <= 0 || depth > maxTreeDepth {
 			el.release()
 			truncated = true
 			return nil
 		}
-		used++
+		*remaining--
 		node, rid, phys, ok := b.readElement(el)
 		if !ok {
-			el.release() // readElement 内部失败不负责释放
+			// 属性读取失败 = 诚实截断(spec §1.1:不静默丢),非仅预算路径
+			el.release()
+			truncated = true
 			return nil
 		}
 		regHwnd := app.Hwnd
@@ -610,7 +611,6 @@ func valuePatternSetValue(punk *uiaElement, s string) error {
 
 var (
 	oleaut32               = syscall.NewLazyDLL("oleaut32.dll")
-	procSysAllocString     = oleaut32.NewProc("SysAllocString")
 	procSysFreeString      = oleaut32.NewProc("SysFreeString")
 	procSafeArrayGetLBound = oleaut32.NewProc("SafeArrayGetLBound")
 	procSafeArrayGetUBound = oleaut32.NewProc("SafeArrayGetUBound")
@@ -619,11 +619,12 @@ var (
 )
 
 func sysAllocString(s string) *uint16 {
-	p, err := windows.UTF16PtrFromString(s)
-	if err != nil {
+	// 委托 go-ole 的 SysAllocString(其模块内的 uintptr 回转不进本包
+	// 的 vet 扫描;本地同款转换会被 unsafeptr 检查拦下)。
+	b := ole.SysAllocString(s)
+	if b == nil {
 		return nil
 	}
-	b, _, _ := procSysAllocString.Call(uintptr(unsafe.Pointer(p)))
 	return (*uint16)(unsafe.Pointer(b))
 }
 

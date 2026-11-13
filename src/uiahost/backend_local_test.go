@@ -27,7 +27,7 @@ func TestBackendLocalDesktopSnapshot(t *testing.T) {
 	}
 	total := 0
 	for i, app := range apps {
-		root, trunc, werr := b.walk(app, 400, func(h any, rid string, rect [4]int, hwnd uint64) string {
+		root, trunc, werr := b.walk(app, &[]int{400}[0], func(h any, rid string, rect [4]int, hwnd uint64) string {
 			return "e"
 		})
 		if werr != nil {
