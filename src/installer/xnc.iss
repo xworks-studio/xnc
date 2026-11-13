@@ -1,4 +1,4 @@
-; xnc.iss - XNC unified installer (spec 2026-09-03-innosetup-installer
+﻿; xnc.iss - XNC unified installer (spec 2026-09-03-innosetup-installer
 ; sections 3/8/9.3). One setup.exe serves install/repair/upgrade/uninstall;
 ; services are disposable derived state - every install path is
 ; stop -> delete -> recreate with a full declaration each time (never

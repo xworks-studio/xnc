@@ -1,4 +1,4 @@
-# build.ps1 - one-shot installer build (spec section 3): build the five
+﻿# build.ps1 - one-shot installer build (spec section 3): build the five
 # binaries via the existing build paths, then compile installer/xnc.iss with
 # ISCC (version + channel injection), and emit the setup exe sha256 to
 # stdout plus a bin\<setup>.sha256 sidecar.
