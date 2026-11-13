@@ -102,7 +102,7 @@ Exit codes:
 		// Core operations
 		newExecCmd(), newRunCmd(), newShellCmd(),
 		newUploadCmd(), newDownloadCmd(),
-		newScreenCmd(), newRdpCmd(),
+		newScreenCmd(), newRdpCmd(), newCUCmd(),
 		// Node & cluster management
 		newNodeCmd(), newClusterCmd(), newTokenCmd(),
 		// Auth & info
