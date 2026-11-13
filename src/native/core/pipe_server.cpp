@@ -909,6 +909,200 @@ Frame HandleKillShell(const Frame& req) {
   return Frame{kFlagResponse, kMsgKillShell, req.request_id, {}};
 }
 
+// ---- 0x0130/0x0131 StartTool / StopTool (2026-11-13 computer-use §6.1) ----
+
+// Tool children (xnc-uia.exe): same lifetime contract as shells - session-
+// scoped workers, never restarted; the CU client observes engine death via
+// its pipe dying and re-opens the session (fresh engine, fresh snapshot).
+struct ToolHost {
+  std::mutex mu;
+  std::map<DWORD, HANDLE> children;  // pid -> owned handle
+};
+ToolHost g_tools;
+
+// Tool watcher: reap + log + drop the registry entry (WatchShellChild 的
+// 镜像,日志 kind=tool 便于区分)。
+void WatchToolChild(DWORD pid, HANDLE child) {
+  WaitForSingleObject(child, INFINITE);
+  DWORD code = 0;
+  if (!GetExitCodeProcess(child, &code)) code = 1;
+  XNC_LOG_INFO("worker_exited kind=tool pid=%lu exit=%lu", pid, code);
+  {
+    std::lock_guard<std::mutex> lk(g_tools.mu);
+    auto it = g_tools.children.find(pid);
+    if (it != g_tools.children.end() && it->second == child)
+      g_tools.children.erase(it);
+  }
+  CloseHandle(child);
+}
+
+// Production tool spawn: xnc-uia.exe (whitelisted next to xnc-core.exe)
+// with the secret on inherited stdin (one 64-hex-char line, xnc-uia 的
+// --secret-stdin 契约)。argv 仅 pipe 名与日志路径——零敏感字段。
+struct ToolSpawnResult {
+  bool ok = false;
+  DWORD pid = 0;
+  HANDLE child = nullptr;
+  char err[24] = {0};
+};
+
+ToolSpawnResult RealToolSpawn(uint32_t session, const wchar_t* pipe_name,
+                              const uint8_t* secret, HANDLE token,
+                              Watchdog* wd) {
+  ToolSpawnResult r{};
+
+  HANDLE sec_rd = nullptr, sec_wr = nullptr;
+  SECURITY_ATTRIBUTES inherit_sa{sizeof(inherit_sa), nullptr, TRUE};
+  if (!CreatePipe(&sec_rd, &sec_wr, &inherit_sa, 0) ||
+      !SetHandleInformation(sec_wr, HANDLE_FLAG_INHERIT, 0)) {
+    const DWORD pipe_err = GetLastError();
+    if (sec_rd) CloseHandle(sec_rd);
+    if (sec_wr) CloseHandle(sec_wr);
+    XNC_LOG_ERROR("start_tool: secret stdin pipe failed err=%lu", pipe_err);
+    snprintf(r.err, sizeof(r.err), "%s", "INTERNAL");
+    return r;
+  }
+
+  std::vector<std::wstring> args = {L"--pipe", pipe_name, L"--secret-stdin",
+                                    L"--log-file", LogFilePath(L"xnc-uia.log")};
+  std::vector<wchar_t*> av;
+  for (auto& a : args) av.push_back(&a[0]);
+  std::wstring cmd;
+  std::string cmd_err;
+  if (!BuildChildCommandLine(L"xnc-uia.exe", static_cast<int>(av.size()),
+                             av.data(), 0, &cmd, &cmd_err)) {
+    CloseHandle(sec_rd);
+    CloseHandle(sec_wr);
+    XNC_LOG_ERROR("start_tool: child cmdline rejected err=\"%s\"",
+                  cmd_err.c_str());
+    snprintf(r.err, sizeof(r.err), "%s", "BAD_PAYLOAD");
+    return r;
+  }
+
+  DWORD pid = 0;
+  HANDLE child = nullptr;
+  std::string err;
+  if (!SpawnInSession(token, L"xnc-uia.exe", cmd.c_str(), &pid, &child,
+                      &err, sec_rd)) {
+    CloseHandle(sec_rd);
+    CloseHandle(sec_wr);
+    XNC_LOG_ERROR("start_tool: spawn failed err=\"%s\"", err.c_str());
+    snprintf(r.err, sizeof(r.err), "%s", "SPAWN_FAILED");
+    return r;
+  }
+  CloseHandle(sec_rd);  // inheritance settled at CreateProcess
+
+  // Secret line: 64 hex chars + '\n', then close (xnc-uia --secret-stdin
+  // contract). Hex/secret never logged.
+  {
+    char hexline[2 * kDesktopSecretLen + 2] = {0};
+    for (size_t i = 0; i < kDesktopSecretLen; i++)
+      sprintf_s(hexline + 2 * i, 3, "%02x", secret[i]);
+    hexline[2 * kDesktopSecretLen] = '\n';
+    DWORD wrote = 0;
+    if (!WriteFile(sec_wr, hexline, 2 * kDesktopSecretLen + 1, &wrote,
+                   nullptr) ||
+        wrote != 2 * kDesktopSecretLen + 1) {
+      XNC_LOG_ERROR("start_tool: secret stdin write failed err=%lu",
+                    GetLastError());
+      // the child exits on its stdin error; the pipe wait reaps below
+    }
+    CloseHandle(sec_wr);
+  }
+
+  if (wd != nullptr) wd->Heartbeat();
+  if (!WaitPipeReady(pipe_name, wd)) {
+    XNC_LOG_ERROR("start_tool: tool pipe not ready in %lums, killing pid=%lu",
+                  kPipeReadyWaitMs, pid);
+    TerminateProcess(child, 1);
+    CloseHandle(child);
+    snprintf(r.err, sizeof(r.err), "%s", "PIPE_TIMEOUT");
+    return r;
+  }
+
+  r.ok = true;
+  r.pid = pid;
+  r.child = child;
+  return r;
+}
+
+// 0x0130: validate + mint user token + spawn xnc-uia.exe + answer its pipe
+// descriptor (CREATE_SHELL 语义子集)。Error ladder: BAD_PAYLOAD (布局/
+// token_kind!=0 —— UIA 引擎恒用户令牌,SYSTEM 形态无意义且不隐式提权)
+// -> SESSION_MISMATCH -> RNG_FAILED -> NO_ACTIVE_SESSION -> SPAWN_FAILED /
+// PIPE_TIMEOUT。
+Frame HandleStartTool(const Frame& req, Watchdog* wd) {
+  // [u32 wts][u8 token_kind]
+  if (req.payload.size() != 5)
+    return ErrorFrame(kMsgStartTool, req.request_id, "BAD_PAYLOAD");
+  const uint32_t raw_wts = GetU32(req.payload.data());
+  const uint8_t token_kind = req.payload[4];
+  if (token_kind != 0) {
+    XNC_LOG_ERROR("start_tool: token_kind=%u rejected (user token only)",
+                  token_kind);
+    return ErrorFrame(kMsgStartTool, req.request_id, "BAD_PAYLOAD");
+  }
+  uint32_t wts = raw_wts == 0xFFFFFFFFu ? CoreWts().console_session() : raw_wts;
+  if (!SessionTargetAllowed(wts, CoreWts().console_session()))
+    return ErrorFrame(kMsgStartTool, req.request_id, "SESSION_MISMATCH");
+
+  uint8_t secret[kDesktopSecretLen];
+  NTSTATUS rng = BCryptGenRandom(nullptr, secret, sizeof(secret),
+                                 BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+  if (!BCRYPT_SUCCESS(rng)) {
+    XNC_LOG_ERROR("start_tool: secret RNG failed status=0x%08lX",
+                  (unsigned long)rng);
+    return ErrorFrame(kMsgStartTool, req.request_id, "RNG_FAILED");
+  }
+
+  // Unique pipe per tool: core pid + monotonic counter (argv fixed at
+  // spawn time, child pid unknown before CreateProcess - shell 同款约定)。
+  static std::atomic<uint32_t> s_tool_counter{0};
+  wchar_t pipe_name[96];
+  swprintf(pipe_name, 96, L"\\\\.\\pipe\\xnc-uia-%lu-%u",
+           GetCurrentProcessId(), s_tool_counter.fetch_add(1) + 1);
+
+  HANDLE token = nullptr;
+  if (!CurrentShellTokenFn()(wts, token_kind, &token)) {
+    if (token != nullptr) CloseHandle(token);
+    return ErrorFrame(kMsgStartTool, req.request_id, "NO_ACTIVE_SESSION");
+  }
+  ToolSpawnResult r = RealToolSpawn(wts, pipe_name, secret, token, wd);
+  CloseHandle(token);
+  if (!r.ok) {
+    XNC_LOG_ERROR("start_tool: spawn failed code=%s", r.err);
+    return ErrorFrame(kMsgStartTool, req.request_id, r.err);
+  }
+
+  {
+    std::lock_guard<std::mutex> lk(g_tools.mu);
+    g_tools.children[r.pid] = r.child;
+  }
+  XNC_LOG_INFO("tool_spawned kind=uia pid=%lu pipe=%ls", r.pid, pipe_name);
+  std::thread(WatchToolChild, r.pid, r.child).detach();
+  return EncodeCreateShellOk(req, r.pid, pipe_name, secret);
+}
+
+// 0x0131: terminate the tool child scoped by the STORED HANDLE
+// (KillShell 同款:idempotent,绝不按镜像名)。
+Frame HandleStopTool(const Frame& req) {
+  if (req.payload.size() != 4)
+    return ErrorFrame(kMsgStopTool, req.request_id, "BAD_PAYLOAD");
+  const uint32_t pid = GetU32(req.payload.data());
+  std::lock_guard<std::mutex> lk(g_tools.mu);
+  auto it = g_tools.children.find(pid);
+  if (it != g_tools.children.end()) {
+    XNC_LOG_INFO("stop_tool pid=%u (scoped by stored handle)", pid);
+    if (g_terminate_process != nullptr)
+      g_terminate_process(it->second, 1);
+    else
+      TerminateProcess(it->second, 1);
+  } else {
+    XNC_LOG_INFO("stop_tool pid=%u unknown (idempotent ok)", pid);
+  }
+  return Frame{kFlagResponse, kMsgStopTool, req.request_id, {}};
+}
+
 // 0x0110 MSG_SAS [char reason[24]] (Task 4). The caller identity IS the
 // mutual-HMAC handshake (only secret holders reach the frame loop);
 // client_pid rides the audit line. Gate: --allow-sas only (ledger minimum
@@ -1227,6 +1421,19 @@ void ServeFrames(TimedIo& io, Watchdog* wd, uint32_t client_pid) {
       }
       case kMsgKillShell: {
         Frame resp = HandleKillShell(f);
+        if (!WriteFrameTimed(io, resp)) return;
+        break;
+      }
+      case kMsgStartTool: {
+        // 2026-11-13 computer-use: spawn xnc-uia.exe (user token) and
+        // answer its pipe descriptor; same pipe-wait note as CreateShell.
+        Frame resp = HandleStartTool(f, wd);
+        wd->Heartbeat();
+        if (!WriteFrameTimed(io, resp)) return;
+        break;
+      }
+      case kMsgStopTool: {
+        Frame resp = HandleStopTool(f);
         if (!WriteFrameTimed(io, resp)) return;
         break;
       }

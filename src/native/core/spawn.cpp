@@ -25,9 +25,11 @@ bool SpawnExeArgAllowed(const wchar_t* exe) {
   if (exe[0] == L'.' && exe[1] == L'\\') name = exe + 2;  // ".\" prefix ok
   // lstrcmpiW: case-insensitive wide compare (filesystem-like). RTV 重构后
   // 桌面工作进程为 xnc-host.exe（Rust），xnc-shell.exe 不变（CreateShell
-  // spawns it next to xnc-core.exe）。
+  // spawns it next to xnc-core.exe）。2026-11-13 computer-use：xnc-uia.exe
+  // （UIA 引擎，StartTool 在用户会话内拉起，与二者同目录约定）。
   return lstrcmpiW(name, L"xnc-host.exe") == 0 ||
-         lstrcmpiW(name, L"xnc-shell.exe") == 0;
+         lstrcmpiW(name, L"xnc-shell.exe") == 0 ||
+         lstrcmpiW(name, L"xnc-uia.exe") == 0;
 }
 
 std::wstring JoinSiblingPath(const std::wstring& dir, const std::wstring& name) {

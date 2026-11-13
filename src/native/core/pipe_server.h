@@ -84,6 +84,21 @@ constexpr uint16_t kMsgSnapshot = 0x0111;
 //     scoped by the STORED child handle - never by image name).
 constexpr uint16_t kMsgCreateShell = 0x0120, kMsgKillShell = 0x0121;
 
+// ---- 2026-11-13 computer-use 设计 §6.1: StartTool / StopTool ----
+//   kMsgStartTool request (LE) [u32 wts][u8 token_kind] — CREATE_SHELL
+//     语义子集:spawn xnc-uia.exe(UIA 引擎,computer-use 会话),argv
+//     仅 --pipe/--secret-stdin/--log-file(secret 行经 stdin 下发,argv
+//     零敏感字段);token_kind 固定 0 = 用户令牌(UIA 客户端必须在目标
+//     交互会话内,SYSTEM 形态无意义 → kind!=0 即 BAD_PAYLOAD,不隐式
+//     提权);wts 同 0xFFFFFFFF 哨兵契约。
+//     -> ok response [u32 pid][u16 nameLen][pipe name utf8][32B secret]
+//        (与 CREATE_SHELL ok 同形,EncodeCreateShellOk 复用)
+//     -> FlagError stable code(BAD_PAYLOAD / SESSION_MISMATCH /
+//        NO_ACTIVE_SESSION / RNG_FAILED / SPAWN_FAILED / PIPE_TIMEOUT)
+//   kMsgStopTool request [u32 pid] -> empty FlagResponse(idempotent;
+//     scoped by the STORED child handle - never by image name)。
+constexpr uint16_t kMsgStartTool = 0x0130, kMsgStopTool = 0x0131;
+
 // Profile whitelist (spec 8.2): core validates the ENUM range only and
 // passes the canonical NAME to xnc-shell.exe, which resolves the exe
 // itself - core never accepts or builds shell paths.
