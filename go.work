@@ -9,6 +9,7 @@ use (
 	./src/rtv
 	./src/server
 	./src/shellhost
+	./src/uiahost
 	./src/shellsmoke
 	./src/tools/desktopreport
 	./src/tools/nalcheck

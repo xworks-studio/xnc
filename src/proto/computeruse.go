@@ -41,10 +41,10 @@ const (
 // CU 稳定拒绝/错误码(CuResult.Code / CuError.Code;agent 会话级拒绝经
 // SESSION_REFUSED 的 Code 走既有 CodeKindUnsupported 等,不在此列)。
 const (
-	CuCodeStaleRef         = "CU_STALE_REF"          // ref 失效:元素移动/被替换,须重新 snapshot
-	CuCodePasswordField    = "CU_PASSWORD_FIELD"     // 密码元素红线:拒绝输入/设值(spec §11.4)
-	CuCodePatternAvailable = "CU_PATTERN_UNSUPPORTED" // 目标无所需 UIA Pattern 且消息路径不适用
-	CuCodeNoFocus          = "CU_NO_FOCUS"           // 键入路径找不到唯一焦点/目标控件
+	CuCodeStaleRef          = "CU_STALE_REF"          // ref 失效:元素移动/被替换,须重新 snapshot
+	CuCodePasswordField     = "CU_PASSWORD_FIELD"     // 密码元素红线:拒绝输入/设值(spec §11.4)
+	CuCodePatternUnsupported = "CU_PATTERN_UNSUPPORTED" // 目标无所需 UIA Pattern 且消息路径不适用
+	CuCodeNoFocus           = "CU_NO_FOCUS"           // 键入路径找不到唯一焦点/目标控件
 	CuCodeGlobalDisabled   = "CU_GLOBAL_INPUT_DISABLED" // 真实输入未过双门禁
 	CuCodeHighIntegrity    = "CU_HIGH_INTEGRITY"     // 提权目标窗口,UIA 固有边界(spec §6.3)
 	CuCodeEngineOffline    = "CU_ENGINE_OFFLINE"     // xnc-uia 引擎进程死亡
