@@ -34,6 +34,8 @@ jobs:
           done
       - name: build shellhost root (linux 编译门禁)
         run: (cd src/shellhost && go build .)
+      - name: build uiahost root (linux 编译门禁)
+        run: (cd src/uiahost && go build .)
         # cmd/xnc-shell-probe 依赖 winio（Windows-only），不在 linux 编译。
       - name: build agent + mockagent (linux 编译门禁)
         run: |

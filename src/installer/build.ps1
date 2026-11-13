@@ -54,6 +54,13 @@ Invoke-Step "build xnc-shell.exe (shellhost)" {
     try { go build -ldflags "-X main.shellVersion=$Version" -o (Join-Path $bin "xnc-shell.exe") . }
     finally { Pop-Location }
 }
+# 六进制（2026-11-13 computer-use）：UIA 引擎，Go；core START_TOOL 在
+# 用户会话内拉起（与 xnc-shell 同 spawn 桥/同目录约定）。
+Invoke-Step "build xnc-uia.exe (uiahost)" {
+    Push-Location (Join-Path $src "uiahost")
+    try { go build -ldflags "-X main.uiaVersion=$Version" -o (Join-Path $bin "xnc-uia.exe") . }
+    finally { Pop-Location }
+}
 # Native build.bat scripts must run via cmd from their own directory (they
 # cd /d %~dp0 themselves, but Start-Process needs a sane working dir anyway).
 # -ReuseNative：bin 里已有 core/desktop 产物时跳过 MSVC（CI 缓存命中路径；
@@ -149,6 +156,7 @@ $versionTargets = @(
     @{ Exe = "xnc-agent.exe";  Flag = "--version" },
     @{ Exe = "xnc.exe";         Flag = "--version" },
     @{ Exe = "xnc-shell.exe";   Flag = "--version" },
+    @{ Exe = "xnc-uia.exe";     Flag = "--version" },
     @{ Exe = "xnc-host.exe";    Flag = "--version" },
     @{ Exe = "xnc-core.exe";    Flag = "--version" }
 )
@@ -218,7 +226,7 @@ function Sign-Artifact([string]$file) {
         Write-Output "build.ps1: signed $(Split-Path -Leaf $file)"
     }
 }
-foreach ($exe in @("xnc-agent.exe", "xnc.exe", "xnc-shell.exe", "xnc-core.exe", "xnc-host.exe")) {
+foreach ($exe in @("xnc-agent.exe", "xnc.exe", "xnc-shell.exe", "xnc-uia.exe", "xnc-core.exe", "xnc-host.exe")) {
     Sign-Artifact (Join-Path $bin $exe)
 }
 # 驱动签名走 signtool（Set-AuthenticodeSignature 不产目录签名所需的
