@@ -87,6 +87,7 @@ func newRouterWithSession(st *db.Store, cfg config.Config, reg *registry.Registr
 		sess.ShellPerNode = cfg.ShellPerNode
 		sess.ShellIdleTimeout = cfg.ShellIdleTimeout
 		sess.ShellMaxLifetime = cfg.ShellMaxLifetime
+		sess.CuPerNode = cfg.CuPerNode
 		sess.DesktopPerNode = cfg.DesktopPerNode
 		sess.DesktopIdleTimeout = cfg.DesktopIdleTimeout
 	}
@@ -284,6 +285,10 @@ func newRouterWithSession(st *db.Store, cfg config.Config, reg *registry.Registr
 		nr.Post("/{id}/files/download", h.fileDownload)
 		// tunnel：RDP 等端口隧道，kind=tunnel，白名单 target 解析 host/port
 		nr.Post("/{id}/tunnel", h.tunnelStart)
+		// computer-use（2026-11-13 原生设计）：UIA 语义面会话，kind=
+		// computer-use，startSession 路径（RBAC operator+，relay sdata
+		// 双腿，帧不透明）；每节点并发上限 + shell 同款 idle 治理
+		nr.Post("/{id}/computer-use", h.cuStart)
 		// screen 会话已随 RTV 重构退役（2026-09-08）：旧 CLI 报退役提示，
 		// 端点不再提供——流式观看走 /desktop，快照恢复列后续 PATCH。
 		// desktop：实时桌面会话（RTV 中继），startSession 路径；

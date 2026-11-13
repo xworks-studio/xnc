@@ -41,6 +41,11 @@ type Manager struct {
 	ShellIdleTimeout time.Duration
 	ShellMaxLifetime time.Duration
 
+	// —— computer-use 会话治理（2026-11-13 原生设计 §8）：每节点并发
+	// 上限（默认 2——CU 引擎是用户会话内的重量级 UIA 进程）；idle/
+	// max-lifetime 复用 Shell* 参数（30m/8h 语义合适），不单设。
+	CuPerNode int
+
 	// —— desktop 会话治理（M1-Slice2）：每节点并发会话上限（默认 4，对齐
 	// agent host pipe 的 max_subs=4——多 viewer 各自独立会话，T6 门 ③；
 	// agent 引用计数语义见 T4 报告）+ idle 无信令活动关闭（pump 每帧刷新
@@ -139,6 +144,7 @@ func New(reg *registry.Registry, log *slog.Logger) *Manager {
 		reg: reg, log: log, sessions: map[string]*session{},
 		desktopLeases: map[uuid.UUID]*desktopLease{},
 		ShellPerNode:  10, ShellIdleTimeout: 30 * time.Minute, ShellMaxLifetime: 8 * time.Hour,
+		CuPerNode:    2,
 		DesktopPerNode: 8, DesktopIdleTimeout: 5 * time.Minute, DesktopLeaseTTL: 60 * time.Second,
 		DesktopStealCooldown: 3 * time.Second,
 		janitorInterval:      janitorDefaultInterval,
@@ -177,6 +183,14 @@ func (m *Manager) Create(nodeID, userID uuid.UUID, kind string, params json.RawM
 		s.lastActivity.Store(now.UnixNano())
 		s.idleTimeout = m.ShellIdleTimeout
 		s.maxLifetime = m.ShellMaxLifetime
+	case proto.KindComputerUse:
+		// CU 复用 shell 的 idle/max-lifetime 治理（janitor 同路径扫
+		// lastActivity）；每节点并发上限独立（见下方锁内判定）。
+		now := time.Now()
+		s.startedAt = now
+		s.lastActivity.Store(now.UnixNano())
+		s.idleTimeout = m.ShellIdleTimeout
+		s.maxLifetime = m.ShellMaxLifetime
 	case proto.KindDesktop:
 		// desktop 只有 idle 治理（无寿命上限：长时间观看合法，输入 = Slice3）。
 		now := time.Now()
@@ -190,6 +204,14 @@ func (m *Manager) Create(nodeID, userID uuid.UUID, kind string, params json.RawM
 		if m.ShellPerNode > 0 && countByNodeLocked(m.sessions, nodeID, proto.KindShell) >= m.ShellPerNode {
 			m.mu.Unlock()
 			return nil, proto.Err(409, proto.CodeSessionLimited, "shell session limit reached")
+		}
+	}
+	if kind == proto.KindComputerUse {
+		// 每节点并发上限（默认 2）：CU 引擎 = 用户会话内 UIA 进程，
+		// 超发只徒增 spawn/枚举开销；锁内判定防超发。
+		if m.CuPerNode > 0 && countByNodeLocked(m.sessions, nodeID, proto.KindComputerUse) >= m.CuPerNode {
+			m.mu.Unlock()
+			return nil, proto.Err(409, proto.CodeSessionLimited, "computer-use session limit reached")
 		}
 	}
 	if kind == proto.KindDesktop {

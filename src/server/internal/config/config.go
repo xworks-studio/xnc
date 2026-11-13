@@ -22,6 +22,7 @@ type Config struct {
 	ShellPerNode       int           // XNC_SHELL_PER_NODE，默认 10，0 = 不限
 	ShellIdleTimeout   time.Duration // XNC_SHELL_IDLE，默认 30m，0 = 不限
 	ShellMaxLifetime   time.Duration // XNC_SHELL_MAX，默认 8h，0 = 不限
+	CuPerNode          int           // XNC_CU_PER_NODE，computer-use 并发上限，默认 2，0 = 不限
 
 	// —— RTV 桌面中继（2026-09-08 重构，替代 TURN/WebRTC 面）。
 	// RTVEmbedded（XNC_RTV_EMBEDDED，默认 false，2026-09-11 主站缩减决策）：
@@ -91,6 +92,7 @@ func Load() (Config, error) {
 		ShellPerNode:          envInt("XNC_SHELL_PER_NODE", 10),
 		ShellIdleTimeout:      envDur("XNC_SHELL_IDLE", 30*time.Minute),
 		ShellMaxLifetime:      envDur("XNC_SHELL_MAX", 8*time.Hour),
+		CuPerNode:             envInt("XNC_CU_PER_NODE", 2),
 		RTVEmbedded:           envBool("XNC_RTV_EMBEDDED", false),
 		RTVStreamEndpoint:     env("XNC_RTV_ENDPOINT", ""),
 		RTVHostAddr:           env("XNC_RTV_HOST_ADDR", ":4433"),
