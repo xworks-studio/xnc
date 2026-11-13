@@ -48,6 +48,8 @@ const (
 	CuCodeGlobalDisabled   = "CU_GLOBAL_INPUT_DISABLED" // 真实输入未过双门禁
 	CuCodeHighIntegrity    = "CU_HIGH_INTEGRITY"     // 提权目标窗口,UIA 固有边界(spec §6.3)
 	CuCodeEngineOffline    = "CU_ENGINE_OFFLINE"     // xnc-uia 引擎进程死亡
+	CuCodeNoActiveSession  = "CU_NO_ACTIVE_SESSION"  // 控制台无用户登录(START_TOOL 透传)
+	CuCodeSessionMismatch  = "CU_SESSION_MISMATCH"   // WTS 会话不匹配(START_TOOL 透传)
 	CuCodeUnsupported      = "CU_UNSUPPORTED"        // 平台不支持(Linux 等)
 	CuCodeBadRequest       = "CU_BAD_REQUEST"        // 帧结构/参数不合法
 	CuCodeNotFound         = "CU_NOT_FOUND"          // ref 不在当前快照内

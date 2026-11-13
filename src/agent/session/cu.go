@@ -26,8 +26,10 @@ import (
 	"xnc/proto"
 )
 
-// cuWsWriteTimeout CU_ERROR 写出时限(创建即失败路径,不悬挂)。
-const cuWsWriteTimeout = 5 * time.Second
+// cuWsWriteTimeout 会话 WS 逐写超时(CU_ERROR 写出与泵转发共用;
+// 10s 对齐 exec/shell——客户端零窗口/半开时防挂死钉住会话与引擎,
+// 2026-11-13 审查修正)。
+const cuWsWriteTimeout = 10 * time.Second
 
 // CU computer-use 处理器。
 type CU struct {

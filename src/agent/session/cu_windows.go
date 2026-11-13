@@ -31,9 +31,8 @@ const (
 )
 
 const (
-	cuCoreTimeout     = 15 * time.Second // START_TOOL 含 spawn + 管道就绪等待
 	cuPipeDialTimeout = 5 * time.Second
-	cuPipeReadFactor  = 2 // 管道帧读上限 = 会话帧上限(同 8MiB,见下)
+	// cuWsWriteTimeout 定义于 cu.go(写错误帧与泵转发共用)。
 )
 
 // Handle 会话主流程(engine.Handler 契约):WS 与引擎管道互泵;任一侧
@@ -58,9 +57,6 @@ func (h *CU) Handle(ctx context.Context, ws *websocket.Conn, sessionID string, p
 		h.writeError(ws, proto.CuCodeEngineOffline, "xnc-core unavailable: "+err.Error())
 		return
 	}
-	dctx, dcancel := context.WithTimeout(context.Background(), cuCoreTimeout)
-	defer dcancel()
-	_ = dctx // START_TOOL 自带 rpcTimeout;此处 ctx 保留给后续按需收紧
 	core, err := coreclient.Dial(corePipe, coreSecret)
 	if err != nil {
 		h.writeError(ws, proto.CuCodeEngineOffline, "dial xnc-core: "+err.Error())
@@ -71,7 +67,27 @@ func (h *CU) Handle(ctx context.Context, ws *websocket.Conn, sessionID string, p
 	pid, pipeName, uiaSecret, err := core.StartTool(coreclient.WTSActiveConsole, coreclient.TokenUser)
 	if err != nil {
 		log.Error("cu: start_tool failed", "err", err)
-		h.writeError(ws, proto.CuCodeEngineOffline, "start xnc-uia: "+err.Error())
+		// 拒绝码透传(审查 P2):core 侧稳定码(NO_ACTIVE_SESSION 等)是
+		// 可编程判别位,吞成 ENGINE_OFFLINE 会误导排障(如控制台无用户
+		// 登录是最常见情形,与"引擎死亡"处治完全不同)。其余(拨号失败
+		// 等)保持 ENGINE_OFFLINE。')
+		code := proto.CuCodeEngineOffline
+		var rej *coreclient.RejectedError
+		if errors.As(err, &rej) {
+			code = proto.CuCodeBadRequest
+			detail := "start_tool rejected: " + rej.Code
+			switch rej.Code {
+			case "NO_ACTIVE_SESSION":
+				code = proto.CuCodeNoActiveSession
+			case "SESSION_MISMATCH":
+				code = proto.CuCodeSessionMismatch
+			case "SPAWN_FAILED", "PIPE_TIMEOUT", "TOKEN_FAILED", "RNG_FAILED":
+				code = proto.CuCodeEngineOffline
+			}
+			h.writeError(ws, code, detail)
+			return
+		}
+		h.writeError(ws, code, "start xnc-uia: "+err.Error())
 		return
 	}
 	log.Info("cu: engine spawned", "session", sessionID, "pid", pid)
@@ -140,8 +156,11 @@ func (h *CU) pump(ctx context.Context, ws *websocket.Conn, pconn net.Conn, sessi
 			}
 			switch f.MessageType {
 			case msgCuResponse:
-				if err := ws.Write(ctx, websocket.MessageText, f.Payload); err != nil {
-					errCh <- err
+				wctx, wcancel := context.WithTimeout(ctx, cuWsWriteTimeout)
+				werr := ws.Write(wctx, websocket.MessageText, f.Payload)
+				wcancel()
+				if werr != nil {
+					errCh <- werr
 					return
 				}
 			case ipc.MsgBye:
