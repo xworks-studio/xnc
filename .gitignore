@@ -49,3 +49,6 @@ mvp/
 
 # IDD 驱动（vendored xncidd）的 MSBuild 产物
 src/third_party/xncidd/**/x64/
+
+# uiahost 本地构建产物（go build 默认名，无 .exe 后缀）
+src/uiahost/uiahost
