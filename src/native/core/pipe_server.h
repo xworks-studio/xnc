@@ -125,8 +125,8 @@ std::vector<std::string> SplitShellEnv(const std::string& envJoined);
 
 // Pure ok-response codec for 0x0120 (selftest golden bytes). Pipe name is
 // program-constructed ASCII.
-Frame EncodeCreateShellOk(const Frame& req, DWORD pid, const std::wstring& pipe,
-                          const uint8_t* secret);
+Frame EncodeCreateShellOk(uint16_t msg_type, const Frame& req, DWORD pid,
+                          const std::wstring& pipe, const uint8_t* secret);
 
 // ---- Worker supervision (spec 15.2), pure units (injected clock in the
 // selftest): desktop crash backoff 1s,2s,4s... capped 60s; crash-loop =

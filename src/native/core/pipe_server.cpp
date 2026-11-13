@@ -886,7 +886,7 @@ Frame HandleCreateShell(const Frame& req, Watchdog* wd) {
       ShellProfileName(sr.profile), sr.token_kind == 0 ? "user" : "system",
       r.pid, pipe_name, sr.mode == 1 ? "oneshot" : "interactive");
   std::thread(WatchShellChild, r.pid, r.child).detach();
-  return EncodeCreateShellOk(req, r.pid, pipe_name, secret);
+  return EncodeCreateShellOk(kMsgCreateShell, req, r.pid, pipe_name, secret);
 }
 
 // 0x0121: terminate the shell child scoped by the STORED HANDLE (pid only
@@ -1038,8 +1038,9 @@ Frame HandleStartTool(const Frame& req, Watchdog* wd) {
   const uint32_t raw_wts = GetU32(req.payload.data());
   const uint8_t token_kind = req.payload[4];
   if (token_kind != 0) {
-    XNC_LOG_ERROR("start_tool: token_kind=%u rejected (user token only)",
-                  token_kind);
+    // 协议误用非运行故障:与 CreateShell 的 BAD_PAYLOAD 同级,INFO 即可。
+    XNC_LOG_INFO("start_tool: token_kind=%u rejected (user token only)",
+                 token_kind);
     return ErrorFrame(kMsgStartTool, req.request_id, "BAD_PAYLOAD");
   }
   uint32_t wts = raw_wts == 0xFFFFFFFFu ? CoreWts().console_session() : raw_wts;
@@ -1080,7 +1081,7 @@ Frame HandleStartTool(const Frame& req, Watchdog* wd) {
   }
   XNC_LOG_INFO("tool_spawned kind=uia pid=%lu pipe=%ls", r.pid, pipe_name);
   std::thread(WatchToolChild, r.pid, r.child).detach();
-  return EncodeCreateShellOk(req, r.pid, pipe_name, secret);
+  return EncodeCreateShellOk(kMsgCreateShell, req, r.pid, pipe_name, secret);
 }
 
 // 0x0131: terminate the tool child scoped by the STORED HANDLE
@@ -1601,8 +1602,8 @@ std::vector<std::string> SplitShellEnv(const std::string& envJoined) {
 
 // [u32 pid][u16 nameLen][name utf8 bytes][32B secret]; pipe name is
 // program-constructed ASCII (plain copy), mirrors EncodeStartCaptureOk.
-Frame EncodeCreateShellOk(const Frame& req, DWORD pid, const std::wstring& pipe,
-                          const uint8_t* secret) {
+Frame EncodeCreateShellOk(uint16_t msg_type, const Frame& req, DWORD pid,
+                          const std::wstring& pipe, const uint8_t* secret) {
   std::string name;
   for (wchar_t c : pipe) name.push_back(c < 128 ? static_cast<char>(c) : '?');
   std::vector<uint8_t> p;
@@ -1799,6 +1800,17 @@ int RunPipeServer(const wchar_t* pipe_name, const uint8_t* secret, size_t secret
     std::lock_guard<std::mutex> lk(g_shells.mu);
     for (auto& e : g_shells.children) {
       XNC_LOG_INFO("shutdown: terminating shell child pid=%lu", e.first);
+      TerminateProcess(e.second, 1);
+    }
+  }
+  // Tool children (xnc-uia) likewise: the engine is an endless accept
+  // loop and SpawnInSession attaches no job object, so without this the
+  // UIA engines would outlive the service (2026-11-13 review: agent's
+  // StopTool is dead here by definition - core is going down).
+  {
+    std::lock_guard<std::mutex> lk(g_tools.mu);
+    for (auto& e : g_tools.children) {
+      XNC_LOG_INFO("shutdown: terminating tool child pid=%lu", e.first);
       TerminateProcess(e.second, 1);
     }
   }

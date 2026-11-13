@@ -194,7 +194,7 @@ bool SpawnInSession(HANDLE token, const wchar_t* exe, const wchar_t* cmdline,
 
   if (!SpawnExeArgAllowed(exe)) {
     if (err)
-      *err = "exe rejected by whitelist (only xnc-host.exe / xnc-shell.exe "
+      *err = "exe rejected by whitelist (only xnc-host.exe / xnc-shell.exe / xnc-uia.exe "
              "next to xnc-core.exe): " + Narrow(exe);
     return false;
   }
