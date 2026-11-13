@@ -20,12 +20,14 @@
 //   - 密码红线:IsPassword 元素拒绝输入/设值,快照 value 恒 <redacted>;
 //   - 无凭据、无网络、无 UI;仅系统组件依赖(UIAutomationCore)。
 //
-// COM 线程模型:服务循环 goroutine runtime.LockOSThread + STA——UIA
-// 客户端必须在初始化 COM 的同一线程上调用(APARTMENTTHREADED)。
+// COM 线程模型:run() 顶部 LockOSThread 覆盖 COM 初始化与全部服务
+// 调用(STA:初始化线程 = 调用线程;netpoller 停泊会迁移 goroutine,
+// 锁必须早于 CoInitializeEx——2026-11-13 审查修正)。
 package main
 
 import (
 	"bufio"
+	"runtime"
 	"encoding/hex"
 	"flag"
 	"fmt"
@@ -79,6 +81,11 @@ func run() int {
 		return 1
 	}
 
+	// COM STA 线程亲和:初始化线程必须 = 后续全部 UIA 调用线程。锁从
+	// run() 顶部一直持有到进程退出(serveConn 不再自锁;netpoller 停泊
+	// 会迁移 goroutine,晚锁 = 盲抽线程——审查 P1)。
+	runtime.LockOSThread()
+	setPerMonitorDpiAwareness()
 	slog.Info("uiahost starting", "version", uiaVersion, "pid", os.Getpid())
 	// 引擎后端:Windows = UIA COM;其余平台 = CU_UNSUPPORTED 桩
 	// (CI go-linux 编译门禁要求本模块可交叉编译)。

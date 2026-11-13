@@ -57,26 +57,6 @@ var controlTypeNames = map[int32]string{
 	50039: "SemanticZoom", 50040: "AppBar",
 }
 
-// ---- 虚表槽位常量(声明顺序索引,IUnknown=0-2) ----
-
-const (
-	vtElementSetFocus        = 3
-	vtElementGetRuntimeId    = 4
-	vtElementGetCurrentPat   = 16
-	vtElementCtrlType        = 21
-	vtElementName            = 23
-	vtElementIsEnabled       = 28
-	vtElementClassName       = 30
-	vtElementIsPassword      = 35
-	vtElementNativeHwnd      = 36
-	vtElementBoundingRect    = 43
-	vtWalkerFirstChild       = 4
-	vtWalkerNextSibling      = 6
-	vtPatternInvoke          = 3
-	vtPatternSetValue        = 3
-	vtPatternCurrentValue    = 4
-)
-
 // ---- COM 包装(最小子集;槽位经偏移取,避免完整 vtable 结构漂移) ----
 
 type uiaAutomation struct{ unk *ole.IUnknown }
@@ -216,6 +196,17 @@ func (v *uiaElement) currentPattern(patternId int32) (*uiaElement, error) {
 		return nil, errors.New("pattern not supported")
 	}
 	return &uiaElement{unk: punk}, nil
+}
+
+
+// setPerMonitorDpiAwareness 声明 Per-Monitor V2 DPI 感知:不声明则进程
+// DPI-unaware,GetDpiForWindow 恒回 96、窗口坐标被系统虚拟化,HiDPI/
+// 多屏下换算与消息坐标全部失真(审查 P1)。user32 直调,Win10 1703+。
+var procSetProcessDpiAwarenessContext = user32.NewProc("SetProcessDpiAwarenessContext")
+
+func setPerMonitorDpiAwareness() {
+	const perMonitorV2 = ^uintptr(3) // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ((HANDLE)-4)
+	_, _, _ = procSetProcessDpiAwarenessContext.Call(perMonitorV2) // 失败(旧系统)容忍:沿用系统默认
 }
 
 // ---- uiaBackend:backend 接口的 Windows 实现 ----
@@ -505,8 +496,12 @@ func (b *uiaBackend) click(el *uiaElement, a proto.CuAct) proto.CuResult {
 	if rerr != nil {
 		return proto.CuResult{Ok: false, Code: proto.CuCodeInternal, Detail: rerr.Error()}
 	}
-	x, y := (rect[0]+rect[2])/2, (rect[1]+rect[3])/2
-	lp := uintptr(x | y<<16)
+	// UIA rect 是屏幕坐标;WM_LBUTTON* 的 lParam 是目标窗口客户区坐标——
+	// 必须经 ScreenToClient(审查 P1:整窗 HWND 应用中心点会系统性偏移
+	// 标题栏+边框)。lParam 用 uint16 回环编码(负客户区坐标合法)。
+	pt := struct{ X, Y int32 }{int32((rect[0] + rect[2]) / 2), int32((rect[1] + rect[3]) / 2)}
+	_, _, _ = procScreenToClient.Call(hwnd, uintptr(unsafe.Pointer(&pt)))
+	lp := uintptr(uint16(pt.X)) | uintptr(uint16(pt.Y))<<16
 	for i := 0; i < clicks; i++ {
 		postMessage(hwnd, wmLButtonDown, mkLButton, lp)
 		postMessage(hwnd, wmLButtonUp, 0, lp)
@@ -542,7 +537,11 @@ func (b *uiaBackend) typeText(el *uiaElement, a proto.CuAct) proto.CuResult {
 	if uerr != nil {
 		return proto.CuResult{Ok: false, Code: proto.CuCodeBadRequest, Detail: "text not utf16-encodable"}
 	}
-	postMessage(hwnd, wmSetText, 0, uintptr(unsafe.Pointer(p)))
+	// SendMessageTimeout:同步发送(跨进程 WM_SETTEXT 由系统封送字符串
+	// 指针),2s 超时防目标窗口挂起;结果弃用(尽力投递语义)。
+	const smtoNormal = 0
+	_, _, _ = procSendMessageTimeoutW.Call(hwnd, uintptr(wmSetText), 0,
+		uintptr(unsafe.Pointer(p)), uintptr(smtoNormal), 2000)
 	return proto.CuResult{Ok: true, Detail: "set via WM_SETTEXT (full replace)"}
 }
 
@@ -613,7 +612,6 @@ var (
 	oleaut32               = syscall.NewLazyDLL("oleaut32.dll")
 	procSysAllocString     = oleaut32.NewProc("SysAllocString")
 	procSysFreeString      = oleaut32.NewProc("SysFreeString")
-	procCoCreateInstance   = syscall.NewLazyDLL("ole32.dll").NewProc("CoCreateInstance")
 	procSafeArrayGetLBound = oleaut32.NewProc("SafeArrayGetLBound")
 	procSafeArrayGetUBound = oleaut32.NewProc("SafeArrayGetUBound")
 	procSafeArrayGetElement = oleaut32.NewProc("SafeArrayGetElement")
@@ -690,6 +688,8 @@ var (
 	procGetDpiForWindow          = user32.NewProc("GetDpiForWindow")
 	procMapVirtualKeyW           = user32.NewProc("MapVirtualKeyW")
 	procPostMessageW             = user32.NewProc("PostMessageW")
+	procScreenToClient           = user32.NewProc("ScreenToClient")
+	procSendMessageTimeoutW      = user32.NewProc("SendMessageTimeoutW")
 )
 
 const (

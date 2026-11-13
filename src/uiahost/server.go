@@ -12,7 +12,6 @@ import (
 	"log/slog"
 	"net"
 	"os"
-	"runtime"
 
 	"xnc/proto"
 	"xnc/proto/ipc"
@@ -51,8 +50,7 @@ func servePipe(pipeName string, secret []byte, b backend, backendErr error) erro
 // serveConn 一条连接的完整生命周期。UIA/COM 调用全部在锁定的 OS 线程
 // 上(APARTMENTTHREADED 契约:初始化线程 = 调用线程)。
 func serveConn(conn net.Conn, secret []byte, b backend, backendErr error) error {
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
+	// 线程锁由 run() 持有(COM STA 亲和;测试走 fake 后端无需锁)。
 
 	if err := serverHandshake(conn, secret); err != nil {
 		return fmt.Errorf("handshake: %w", err)
