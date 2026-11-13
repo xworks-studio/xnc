@@ -7,6 +7,7 @@
 package main
 
 import (
+	"os"
 	"os/exec"
 
 	"github.com/go-ole/go-ole"
@@ -19,6 +20,12 @@ import (
 )
 
 func TestPasswordRedlineLocal(t *testing.T) {
+	// opt-in:真桌面探针(枚举窗口/弹 WinForms 对话框)——CI 的 Windows
+	// runner 是交互会话,COM 能初始化、跳过条件不会触发,必须显式
+	// XNC_UIA_LOCAL=1 才跑(2026-11-13 审查:防环境耦合 flake)。
+	if os.Getenv("XNC_UIA_LOCAL") != "1" {
+		t.Skip("local desktop probe: set XNC_UIA_LOCAL=1 to run")
+	}
 	bi, err := newBackend()
 	if err != nil {
 		t.Skipf("backend init failed: %v", err)

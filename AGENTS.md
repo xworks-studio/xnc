@@ -183,8 +183,8 @@ vcpkg 无基线锁定，ffmpeg 头漂移（FF_PROFILE_* 枚举缺定义）编译
    "GitHub Release → 生产" 的自动链。`/installer.json` 与下载页随后更新。
    在线 agent 经 WS 推送/6h 轮询/`xnc upgrade` 升级（秒级中断，失败自动
    回滚+拉黑）。
-2. 本地构建：`make installer VERSION=<v>` 等价。五二进制（agent/core/
-   host/shell/CLI，xnc-desktop 已换 xnc-host）版本同源注入；host 为
+2. 本地构建：`make installer VERSION=<v>` 等价。六二进制（agent/core/
+   host/shell/CLI/uia，2026-11-13 computer-use 起）版本同源注入；host 为
    cargo 构建（需 VCPKG_ROOT/LIBCLANG_PATH，`-ReuseNative` 可复用缓存）。
 3. **升级安全网**：看门狗 schtask + installer-cache 回滚源 + 24h 过期
    pending 兜底；发布坏版本的自愈路径已内建（修复 = 新 PATCH 版本，同版本

@@ -240,7 +240,7 @@ begin
     '# install dir (mirror-path match; dev machines may run same-named exes' + #13#10 +
     '# from elsewhere).' + #13#10 +
     '$prefix = $InstallDir.TrimEnd(''\'') + ''\''' + #13#10 +
-    '$procs = @(Get-CimInstance Win32_Process -Filter ''Name="xnc-host.exe" OR Name="xnc-shell.exe"'' -ErrorAction SilentlyContinue)' + #13#10 +
+    '$procs = @(Get-CimInstance Win32_Process -Filter ''Name="xnc-host.exe" OR Name="xnc-shell.exe" OR Name="xnc-uia.exe"'' -ErrorAction SilentlyContinue)' + #13#10 +
     'foreach ($p in $procs) {' + #13#10 +
     '    if ($p.ExecutablePath -and $p.ExecutablePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {' + #13#10 +
     '        Log "prep: killing residual $($p.Name) pid=$($p.ProcessId)"' + #13#10 +
