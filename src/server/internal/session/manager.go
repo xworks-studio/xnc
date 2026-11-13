@@ -645,7 +645,10 @@ func (m *Manager) sweep(now time.Time) {
 	}
 	for id, s := range m.sessions {
 		switch s.Kind {
-		case proto.KindShell:
+		case proto.KindShell, proto.KindComputerUse:
+			// CU 与 shell 同款 idle/max-lifetime 治理(2026-11-13 审查:
+			// Create 快照了治理参数但 sweep 漏扫,双腿静默会话永不回收,
+			// 白占每节点 2 个配额并钉住节点侧 UIA 引擎)。
 			if s.maxLifetime > 0 && now.Sub(s.startedAt) > s.maxLifetime {
 				expire = append(expire, expiration{id, "max-lifetime"})
 				continue

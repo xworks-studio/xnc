@@ -442,3 +442,20 @@ func TestDesktopControlFlow(t *testing.T) {
 	assert.False(t, ok)
 	assert.Equal(t, "no-session", reason)
 }
+
+// TestIdleTimeoutClosesComputerUse：CU 会话必须走 shell 同款 idle 治理
+// （2026-11-13 审查:Create 快照了治理参数但 sweep 漏扫 CU——双腿静默
+// 会话永不回收，白占每节点配额并钉住节点侧 UIA 引擎进程）。
+func TestIdleTimeoutClosesComputerUse(t *testing.T) {
+	id, m := onlineMgr(t)
+	defer m.Close()
+	m.ShellIdleTimeout = 100 * time.Millisecond
+	m.setJanitorInterval(30 * time.Millisecond)
+
+	var reasons []string
+	res, _ := m.Create(id, uuid.New(), proto.KindComputerUse, []byte(`{}`))
+	m.SetFinishFn(res.Session, func(r string) { reasons = append(reasons, r) })
+
+	require.Eventually(t, func() bool { return len(reasons) > 0 }, 3*time.Second, 50*time.Millisecond)
+	assert.Equal(t, "idle-timeout", reasons[0])
+}

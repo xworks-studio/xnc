@@ -37,5 +37,11 @@ func (h *handlers) cuStart(w http.ResponseWriter, r *http.Request) {
 		respondError(w, proto.Err(500, proto.CodeInternal, "encode params"))
 		return
 	}
-	h.startSession(w, r, proto.KindComputerUse, params, "cu.start", "cu.finish", nil, nil, nil, nil)
+	// globalInput=true = 请求危险能力(真实输入的会话侧半门禁),审计行
+	// 须可辨(对齐 exec system=true 标记惯例;另一半门禁在节点机器环境)。')
+	var audit map[string]string
+	if req.GlobalInput {
+		audit = map[string]string{"globalInput": "true"}
+	}
+	h.startSession(w, r, proto.KindComputerUse, params, "cu.start", "cu.finish", nil, audit, nil, nil)
 }
