@@ -160,3 +160,36 @@ func TestSetupNotFound(t *testing.T) {
 		assert.Equal(t, 404, resp.StatusCode, p+"?channel=beta")
 	}
 }
+
+// TestSetupHead：HEAD /installer /installer.json /install.sh 返回 200 与
+// 对应响应头，不再落入 SPA 兜底（AGENTS.md §8 已知小缺口修复）。
+func TestSetupHead(t *testing.T) {
+	env := NewTestEnv(t)
+	srv := httptest.NewServer(env.Router)
+	defer srv.Close()
+
+	seedChannelRelease(t, env, "stable", "0.4.7")
+	wantBytes := []byte("setup-bytes-stable-0.4.7")
+
+	for _, tc := range []struct {
+		path string
+		ct   string
+	}{
+		{"/installer", "application/octet-stream"},
+		{"/installer.json", "application/json"},
+		{"/install.sh", "text/x-shellscript; charset=utf-8"},
+	} {
+		resp, err := http.Head(srv.URL + tc.path)
+		require.NoError(t, err, tc.path)
+		b, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		require.NoError(t, err, tc.path)
+		assert.Equal(t, http.StatusOK, resp.StatusCode, tc.path)
+		assert.Equal(t, tc.ct, resp.Header.Get("Content-Type"), tc.path)
+		assert.Empty(t, b, "HEAD body must be empty for %s", tc.path)
+		if tc.path == "/installer" {
+			assert.Equal(t, sha256Hex(wantBytes), resp.Header.Get("X-Xnc-Sha256"))
+			assert.Equal(t, int64(len(wantBytes)), resp.ContentLength)
+		}
+	}
+}

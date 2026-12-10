@@ -82,6 +82,7 @@ func NewRouterWithSession(st *db.Store, cfg config.Config, reg *registry.Registr
 // newRouterWithSession 共享构造：返回 router 与停止后台 worker 的闭包（生产经
 // NewApp().Close() 调用；测试直接经 manager.Stop() 治理）。
 func newRouterWithSession(st *db.Store, cfg config.Config, reg *registry.Registry, sess *session.Manager) (http.Handler, func()) {
+	ownsSess := sess == nil
 	if sess == nil {
 		sess = session.New(reg, slog.Default())
 		sess.ShellPerNode = cfg.ShellPerNode
@@ -249,7 +250,7 @@ func newRouterWithSession(st *db.Store, cfg config.Config, reg *registry.Registr
 		ar.Delete("/releases/{id}", h.adminDeleteRelease)
 		ar.Post("/rollout", h.adminRollout)
 		// relay 池管理（relay-plane）：列出/状态流转（审批 pending → active
-		// 等；admin = cluster owner，与 releases 同判定）。
+		// 等；admin = users.is_admin，与 releases 同判定）。
 		ar.Get("/relays", h.adminListRelays)
 		ar.Patch("/relays/{id}", h.adminSetRelayStatus)
 	})
@@ -266,9 +267,12 @@ func newRouterWithSession(st *db.Store, cfg config.Config, reg *registry.Registr
 	// 已换轨）。安装器是唯一安装入口：历史的一行流（/a/* /c* /install/*.ps1）
 	// 已在上线前整体移除。
 	r.Get("/installer", h.setupDownload)
+	r.Head("/installer", h.setupDownload)
 	r.Get("/installer.json", h.setupManifest)
+	r.Head("/installer.json", h.setupManifest)
 	// Linux 一键安装引导（curl -L /install.sh | sudo bash；平台化分发）。
 	r.Get("/install.sh", h.installScript)
+	r.Head("/install.sh", h.installScript)
 
 	r.Route("/api/nodes", func(nr chi.Router) {
 		nr.Use(auth.Middleware(cfg.JWTSecret, st))
@@ -313,5 +317,11 @@ func newRouterWithSession(st *db.Store, cfg config.Config, reg *registry.Registr
 	// index.html（react-router 客户端路由）；/api/* 前缀在 handler 内
 	// 保持 404，不被 SPA 吞掉。
 	r.Mount("/", server.SPAHandler())
-	return r, func() { h.pool.Stop(); _ = h.Close() }
+	return r, func() {
+		h.pool.Stop()
+		if ownsSess {
+			sess.Close()
+		}
+		_ = h.Close()
+	}
 }

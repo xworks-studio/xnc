@@ -15,6 +15,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strconv"
 
 	"xnc/proto"
 	"xnc/server/internal/db/sqlc"
@@ -91,8 +92,12 @@ func (h *handlers) setupDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+	w.Header().Set("Content-Length", strconv.FormatInt(art.Size, 10))
 	w.Header().Set("X-Xnc-Sha256", art.Sha256)
 	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
 	_, _ = w.Write(art.Data)
 }
 
@@ -176,6 +181,10 @@ tar xzf "$TMP/xnc.tar.gz" -C "$TMP"
 sh "$TMP/install.sh"
 `, channel, base, base, channel, base, channel)
 	w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
+	w.Header().Set("Content-Length", strconv.Itoa(len(script)))
 	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
 	_, _ = w.Write([]byte(script))
 }

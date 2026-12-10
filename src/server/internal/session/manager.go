@@ -63,6 +63,13 @@ type Manager struct {
 	// 防抖窗口——窗口内第三个会话再抢会被拒（防两人对点互抢；测试可缩短）。
 	DesktopStealCooldown time.Duration
 
+	// RelayOrphanTimeout：经外置 relay 路由（MarkRelayRouted 停掉了 Opening
+	// TTL）且无专属 idle 策略的会话（exec/file/tunnel）的孤儿回收兜底阈值。
+	// 正常存活期间 relay 每 10s 经 RELAY_STATS.ActiveSids 代 Touch；若 relay
+	// 断控/重启丢失 RELAY_SESSION_CLOSED，超过本阈值未再收到活跃触碰即回收，
+	// 防止会话表永久泄漏。0 = 禁用；默认 3 分钟。
+	RelayOrphanTimeout time.Duration
+
 	// desktopLeases：per-node 输入 lease 仲裁表（M2-Slice3 Task 4，spec
 	// §11.1）。server 只裁「谁 MAY hold」——每节点同时至多一个活约；执行
 	// （输入放行/SAS capability）在 agent 侧凭 params.leaseId 完成
@@ -147,6 +154,7 @@ func New(reg *registry.Registry, log *slog.Logger) *Manager {
 		CuPerNode:    2,
 		DesktopPerNode: 8, DesktopIdleTimeout: 5 * time.Minute, DesktopLeaseTTL: 60 * time.Second,
 		DesktopStealCooldown: 3 * time.Second,
+		RelayOrphanTimeout:   3 * time.Minute,
 		janitorInterval:      janitorDefaultInterval,
 		stopJanitor:          make(chan struct{}),
 		kickJanitor:          make(chan struct{}, 1),
@@ -170,32 +178,26 @@ func (m *Manager) Create(nodeID, userID uuid.UUID, kind string, params json.RawM
 	if !m.reg.Online(nodeID.String()) {
 		return nil, proto.Err(409, proto.CodeNodeOffline, "node is offline")
 	}
+	now := time.Now()
 	s := &session{
 		ID: uuid.NewString(), Kind: kind, NodeID: nodeID, UserID: userID,
 		Params: params, agentToken: newToken(), clientToken: newToken(),
-		expiresAt: time.Now().Add(openingTTL),
+		expiresAt: now.Add(openingTTL),
+		startedAt: now,
 	}
+	s.lastActivity.Store(now.UnixNano())
 	switch kind {
 	case proto.KindShell:
 		// 治理参数创建时快照：janitor 只读会话内副本，免与配置覆写竞争。
-		now := time.Now()
-		s.startedAt = now
-		s.lastActivity.Store(now.UnixNano())
 		s.idleTimeout = m.ShellIdleTimeout
 		s.maxLifetime = m.ShellMaxLifetime
 	case proto.KindComputerUse:
 		// CU 复用 shell 的 idle/max-lifetime 治理（janitor 同路径扫
 		// lastActivity）；每节点并发上限独立（见下方锁内判定）。
-		now := time.Now()
-		s.startedAt = now
-		s.lastActivity.Store(now.UnixNano())
 		s.idleTimeout = m.ShellIdleTimeout
 		s.maxLifetime = m.ShellMaxLifetime
 	case proto.KindDesktop:
 		// desktop 只有 idle 治理（无寿命上限：长时间观看合法，输入 = Slice3）。
-		now := time.Now()
-		s.startedAt = now
-		s.lastActivity.Store(now.UnixNano())
 		s.idleTimeout = m.DesktopIdleTimeout
 	}
 	m.mu.Lock()
@@ -525,6 +527,7 @@ func (m *Manager) MarkRelayRouted(sessionID string) {
 	}
 	s.relayRouted = true
 	s.glued = true // 双腿在外粘合：主站不再期待 attach
+	s.lastActivity.Store(time.Now().UnixNano())
 	if s.ttl != nil {
 		s.ttl.Stop()
 	}
@@ -659,6 +662,14 @@ func (m *Manager) sweep(now time.Time) {
 		case proto.KindDesktop:
 			if s.idleTimeout > 0 && now.Sub(time.Unix(0, s.lastActivity.Load())) > s.idleTimeout {
 				expire = append(expire, expiration{id, "idle-timeout"})
+			}
+		default:
+			// relay 路由的非长会话（exec/file/tunnel）已停掉 Opening TTL：
+			// 依赖 relay 10s 周期 ActiveSids 续活；若终局上报因断控丢失，
+			// 超 RelayOrphanTimeout 未触碰即兜底回收，防止会话表永久泄漏。
+			if s.relayRouted && m.RelayOrphanTimeout > 0 &&
+				now.Sub(time.Unix(0, s.lastActivity.Load())) > m.RelayOrphanTimeout {
+				expire = append(expire, expiration{id, "relay-orphan"})
 			}
 		}
 	}

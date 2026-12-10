@@ -459,3 +459,40 @@ func TestIdleTimeoutClosesComputerUse(t *testing.T) {
 	require.Eventually(t, func() bool { return len(reasons) > 0 }, 3*time.Second, 50*time.Millisecond)
 	assert.Equal(t, "idle-timeout", reasons[0])
 }
+
+// TestRelayRoutedOrphanSwept：relay 路由的非长会话（exec/file/tunnel）停掉
+// Opening TTL 后，若丢失 RELAY_SESSION_CLOSED 终局上报，超过
+// RelayOrphanTimeout 未收到 ActiveSids Touch 即被 janitor 回收，防止泄漏。
+func TestRelayRoutedOrphanSwept(t *testing.T) {
+	id, m := onlineMgr(t)
+	defer m.Close()
+	m.RelayOrphanTimeout = 120 * time.Millisecond
+	m.setJanitorInterval(30 * time.Millisecond)
+
+	res, apiErr := m.Create(id, uuid.New(), proto.KindExec, []byte(`{}`))
+	require.Nil(t, apiErr)
+	m.MarkRelayRouted(res.Session.ID)
+
+	closed := make(chan string, 1)
+	m.SetFinishFn(res.Session, func(r string) { closed <- r })
+
+	// 活跃期间持续 TouchActivity（模拟 relay 10s STATS ActiveSids）不应被扫。
+	for i := 0; i < 4; i++ {
+		time.Sleep(50 * time.Millisecond)
+		m.TouchActivity(res.Session.ID)
+	}
+	select {
+	case r := <-closed:
+		t.Fatalf("active relay-routed exec swept prematurely: %s", r)
+	default:
+	}
+
+	// 停止 Touch 后超过 RelayOrphanTimeout → 回收并带 relay-orphan 原因。
+	select {
+	case r := <-closed:
+		assert.Equal(t, "relay-orphan", r)
+	case <-time.After(2 * time.Second):
+		t.Fatal("orphaned relay-routed exec was not swept")
+	}
+	assert.Equal(t, 0, m.CountActive(proto.KindExec))
+}
