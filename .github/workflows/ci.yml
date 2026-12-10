@@ -26,16 +26,16 @@ jobs:
       # 归 go-windows 覆盖；linux 侧 agent+mockagent 只做编译+vet 门禁
       # （src/agent/session 的预存在 linux 构建失败已随 Linux 节点支持修复）。
       # rtvload 依赖 quic-go（跨平台，linux 覆盖）。
-      - name: test (proto server cli shellsmoke tools)
+      - name: test (proto rtv relay server cli shellsmoke tools)
         run: |
-          for m in src/proto src/server src/cli src/shellsmoke src/tools/desktopreport src/tools/nalcheck src/tools/rtvload; do
+          for m in src/proto src/rtv src/relay src/server src/cli src/shellsmoke src/tools/desktopreport src/tools/nalcheck src/tools/rtvload; do
             echo "=== $m ==="
-            (cd "$m" && go vet ./... && go test ./... )
+            (cd "$m" && go vet ./... && go test -race ./... )
           done
       - name: build shellhost root (linux 编译门禁)
         run: (cd src/shellhost && go build .)
       - name: build+test uiahost (linux 门禁;engine 层平台中立)
-        run: (cd src/uiahost && go build . && go vet . && go test .)
+        run: (cd src/uiahost && go build . && go vet . && go test -race .)
         # cmd/xnc-shell-probe 依赖 winio（Windows-only），不在 linux 编译。
       - name: build agent + mockagent (linux 编译门禁)
         run: |

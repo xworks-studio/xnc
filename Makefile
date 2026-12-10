@@ -1,6 +1,6 @@
 # 代码模块统一在 src/ 下（2026-09-09 重构）；bin/（产物）、deploy/（运维）
 # 留在仓库根。
-MODULES := src/proto src/server src/agent src/cli src/mockagent src/shellsmoke
+MODULES := src/proto src/rtv src/relay src/server src/agent src/cli src/uiahost src/mockagent src/shellsmoke src/tools/desktopreport src/tools/nalcheck src/tools/rtvload
 
 # 版本注入（版本单一来源）：构建时经 -ldflags 注入，缺省回落 0.0.0-dev。
 # 例: make build-prod VERSION=0.4.6   （安装器打包版本须与注入值一致）

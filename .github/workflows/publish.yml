@@ -67,11 +67,11 @@ jobs:
           path: vcpkg-bincache
           key: vcpkg-bin-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
 
-      - name: vcpkg install (host deps - ffmpeg hw encoders + libyuv)
+      - name: vcpkg install (host deps - aligned with ci.yml host-rust)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
-          & C:\vcpkg\vcpkg.exe install --triplet x64-windows-static ffmpeg[amf,nvcodec,qsv] libyuv
+          & C:\vcpkg\vcpkg.exe install --triplet x64-windows-static ffmpeg[amf,avcodec,avformat,core,nvcodec,openh264,qsv,swresample,swscale] libyuv
 
       - name: install Inno Setup
         shell: pwsh
