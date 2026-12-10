@@ -12,24 +12,37 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"xnc/proto"
 )
 
-// linuxFixt 重定向安装布局到临时目录并记录 systemctl restart 次数。
+type wdRegCall struct {
+	unit     string
+	delaySec int
+	script   string
+}
+
+// linuxFixt 重定向安装布局到临时目录并记录 systemctl / systemd-run 动作。
 type linuxFixt struct {
-	root     string
-	versions string
-	restarts int
-	restore  func()
+	root      string
+	versions  string
+	restarts  int
+	wdRegs    []wdRegCall
+	wdDeletes []string
+	restore   func()
 }
 
 func newLinuxFixt(t *testing.T, currentVersion string) *linuxFixt {
@@ -44,13 +57,23 @@ func newLinuxFixt(t *testing.T, currentVersion string) *linuxFixt {
 
 	oldRoot, oldVersions, oldCurrent := xncInstallRoot, xncVersionsDir, xncCurrentLink
 	oldRestart := systemctlRestart
+	oldWdRun, oldWdDel := systemdRunWatchdog, systemdDeleteWatchdog
 	xncInstallRoot = root
 	xncVersionsDir = f.versions
 	xncCurrentLink = filepath.Join(root, "current")
 	systemctlRestart = func() error { f.restarts++; return nil }
+	systemdRunWatchdog = func(unit string, delaySec int, scriptPath string) error {
+		f.wdRegs = append(f.wdRegs, wdRegCall{unit: unit, delaySec: delaySec, script: scriptPath})
+		return nil
+	}
+	systemdDeleteWatchdog = func(unit string) error {
+		f.wdDeletes = append(f.wdDeletes, unit)
+		return nil
+	}
 	f.restore = func() {
 		xncInstallRoot, xncVersionsDir, xncCurrentLink = oldRoot, oldVersions, oldCurrent
 		systemctlRestart = oldRestart
+		systemdRunWatchdog, systemdDeleteWatchdog = oldWdRun, oldWdDel
 	}
 	t.Cleanup(f.restore)
 	return f
@@ -111,6 +134,12 @@ func TestLinuxApplyTarballUpdate(t *testing.T) {
 	assert.Equal(t, 1, f.restarts)
 	_, perr := os.Stat(filepath.Join(stateDir, pendingName))
 	assert.NoError(t, perr, "pending marker expected (awaiting self-check)")
+	// 外部看门狗已写入 watchdog.sh 并经 systemd-run 注册。
+	require.Len(t, f.wdRegs, 1)
+	assert.Equal(t, linuxWatchdogUnit, f.wdRegs[0].unit)
+	assert.Equal(t, filepath.Join(stateDir, linuxWatchdogFile), f.wdRegs[0].script)
+	assert.Greater(t, f.wdRegs[0].delaySec, 0)
+	require.FileExists(t, filepath.Join(stateDir, linuxWatchdogFile))
 	// 回滚源形态：无缓存 tarball，但版本目录 0.1.0 在（rollbackReady）。
 	assert.True(t, u.rollbackReady("0.1.0"))
 }
@@ -134,6 +163,7 @@ func TestLinuxRollbackViaVersionDir(t *testing.T) {
 	assert.Equal(t, 1, f.restarts)
 	_, err = os.Stat(filepath.Join(stateDir, pendingName))
 	assert.True(t, os.IsNotExist(err), "pending must be cleared after rollback")
+	assert.Equal(t, []string{linuxWatchdogUnit}, f.wdDeletes)
 }
 
 func TestLinuxPayloadVersionMismatch(t *testing.T) {
@@ -214,4 +244,177 @@ func TestLinuxExtractRejectsTraversal(t *testing.T) {
 	err = extractTarGz(src, t.TempDir())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "escapes")
+}
+
+// TestLinuxWatchdogScriptGeneration 校验 watchdog.sh 落盘权限（0700）、纯 LF、
+// 路径转义及关键回滚步骤（校验 pending → 解析 from → 检查目标二进制 →
+// 原子切链 → 写 update-audit.json → 删 pending → systemctl restart）。
+func TestLinuxWatchdogScriptGeneration(t *testing.T) {
+	f := newLinuxFixt(t, "0.1.0")
+	stateDir := filepath.Join(t.TempDir(), "state'dir")
+
+	script, err := writeLinuxWatchdogScript(stateDir)
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(stateDir, linuxWatchdogFile), script)
+
+	st, err := os.Stat(script)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o700), st.Mode().Perm(), "watchdog.sh must be 0700")
+
+	raw, err := os.ReadFile(script)
+	require.NoError(t, err)
+	body := string(raw)
+	assert.True(t, strings.HasPrefix(body, "#!/bin/sh\n"), "POSIX sh shebang required")
+	assert.NotContains(t, body, "\r", "watchdog.sh must use LF only")
+	assert.Contains(t, body, "STATE_DIR='"+escapeSHSingleQuoted(stateDir)+"'")
+	assert.Contains(t, body, "VERSIONS_DIR='"+f.versions+"'")
+	assert.Contains(t, body, "CURRENT_LINK='"+filepath.Join(f.root, "current")+"'")
+	assert.Contains(t, body, "update-pending.json")
+	assert.Contains(t, body, "update-audit.json")
+	assert.Contains(t, body, `"event":"update_rollback"`)
+	assert.Contains(t, body, "mv -Tf")
+	assert.Contains(t, body, `systemctl restart "$SERVICE_UNIT"`)
+}
+
+// TestLinuxRegisterWatchdogTaskArgs 校验 registerWatchdogTask 写入脚本并以
+// 正确的 unit / 相对延迟秒数 / 脚本路径调用 systemdRunWatchdog；过去时间戳
+// 收敛为至少 1s。
+func TestLinuxRegisterWatchdogTaskArgs(t *testing.T) {
+	f := newLinuxFixt(t, "0.1.0")
+	stateDir := t.TempDir()
+	base := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	u := newLinuxUpdater(t, "https://xnc.invalid", stateDir, "0.1.0")
+	u.now = func() time.Time { return base }
+
+	require.NoError(t, u.registerWatchdogTask(base.Add(17*time.Minute)))
+	require.Len(t, f.wdRegs, 1)
+	assert.Equal(t, linuxWatchdogUnit, f.wdRegs[0].unit)
+	assert.Equal(t, 17*60, f.wdRegs[0].delaySec)
+	assert.Equal(t, filepath.Join(stateDir, linuxWatchdogFile), f.wdRegs[0].script)
+	require.FileExists(t, f.wdRegs[0].script)
+
+	// 触发时间已过 → delaySec 兜底为 1s（systemd-run --on-active 不接受 ≤0）。
+	require.NoError(t, u.registerWatchdogTask(base.Add(-30*time.Second)))
+	require.Len(t, f.wdRegs, 2)
+	assert.Equal(t, 1, f.wdRegs[1].delaySec)
+}
+
+// TestLinuxRegisterWatchdogGracefulDegrade 无 systemd-run 或非 systemd 容器
+// 环境下告警降级返回 nil（不阻断更新）；真实错误则原样返回。
+func TestLinuxRegisterWatchdogGracefulDegrade(t *testing.T) {
+	_ = newLinuxFixt(t, "0.1.0")
+	stateDir := t.TempDir()
+	u := newLinuxUpdater(t, "https://xnc.invalid", stateDir, "0.1.0")
+
+	// 1. 找不到 systemd-run（exec.ErrNotFound）→ 优雅降级
+	systemdRunWatchdog = func(string, int, string) error {
+		return &exec.Error{Name: "systemd-run", Err: exec.ErrNotFound}
+	}
+	require.NoError(t, u.registerWatchdogTask(time.Now().Add(time.Minute)))
+
+	// 2. 非 systemd 容器（D-Bus 不可用）→ 优雅降级
+	systemdRunWatchdog = func(string, int, string) error {
+		return errors.New("systemd-run xnc-rollback-watchdog: exit status 1: System has not been booted with systemd as init system")
+	}
+	require.NoError(t, u.registerWatchdogTask(time.Now().Add(time.Minute)))
+
+	// 3. 真实失败（如权限错误）→ 向上报错
+	systemdRunWatchdog = func(string, int, string) error {
+		return errors.New("systemd-run xnc-rollback-watchdog: permission denied")
+	}
+	err := u.registerWatchdogTask(time.Now().Add(time.Minute))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "permission denied")
+}
+
+// TestLinuxDeleteWatchdogTaskCleanup 校验 deleteWatchdogTask 停止/重置瞬态单元、
+// 删除 watchdog.sh，且重复调用幂等安全。
+func TestLinuxDeleteWatchdogTaskCleanup(t *testing.T) {
+	f := newLinuxFixt(t, "0.1.0")
+	stateDir := t.TempDir()
+	u := newLinuxUpdater(t, "https://xnc.invalid", stateDir, "0.1.0")
+
+	require.NoError(t, u.registerWatchdogTask(time.Now().Add(5*time.Minute)))
+	script := filepath.Join(stateDir, linuxWatchdogFile)
+	require.FileExists(t, script)
+
+	u.deleteWatchdogTask()
+	assert.Equal(t, []string{linuxWatchdogUnit}, f.wdDeletes)
+	_, err := os.Stat(script)
+	assert.True(t, os.IsNotExist(err), "watchdog.sh must be removed")
+
+	// 再次清理（脚本已不存在）：幂等不 panic。
+	u.deleteWatchdogTask()
+	assert.Equal(t, []string{linuxWatchdogUnit, linuxWatchdogUnit}, f.wdDeletes)
+}
+
+// TestLinuxWatchdogScriptExecution 在 Linux 上用真实 /bin/sh + 假 systemctl
+// 端到端验证 watchdog.sh 的三条路径：无 pending 退出 0、pending 存活触发回滚
+// 与延迟审计落盘、回滚目标缺失时保留 pending 供兜底重试。
+func TestLinuxWatchdogScriptExecution(t *testing.T) {
+	f := newLinuxFixt(t, "0.1.0")
+	stateDir := t.TempDir()
+	script, err := writeLinuxWatchdogScript(stateDir)
+	require.NoError(t, err)
+
+	// 构造假 systemctl 记录调用参数，不触碰真实系统服务。
+	fakeBin := t.TempDir()
+	callLog := filepath.Join(fakeBin, "systemctl.log")
+	fakeSystemctl := "#!/bin/sh\necho \"$*\" >> '" + escapeSHSingleQuoted(callLog) + "'\n"
+	require.NoError(t, os.WriteFile(filepath.Join(fakeBin, "systemctl"), []byte(fakeSystemctl), 0o755))
+	runScript := func() ([]byte, error) {
+		cmd := exec.Command("/bin/sh", script)
+		cmd.Env = append(os.Environ(), "PATH="+fakeBin+":"+os.Getenv("PATH"))
+		return cmd.CombinedOutput()
+	}
+
+	// 1. 无 pending：静默退出 0，不触发 systemctl。
+	out, err := runScript()
+	require.NoError(t, err, "no-pending run output: %s", out)
+	_, statErr := os.Stat(callLog)
+	assert.True(t, os.IsNotExist(statErr), "systemctl must not run without pending")
+
+	// 2. pending 存活且 current 指向坏版本 0.2.0：原子切回 0.1.0 + 写审计 + 删 pending + 重启服务。
+	require.NoError(t, os.Remove(filepath.Join(f.root, "current")))
+	require.NoError(t, os.Symlink(filepath.Join(f.versions, "0.2.0"), filepath.Join(f.root, "current")))
+	require.NoError(t, SavePending(stateDir, &PendingUpdate{
+		From:      "0.1.0",
+		To:        "0.2.0",
+		StartedAt: time.Now().UTC(),
+		Deadline:  time.Now().Add(15 * time.Minute).UTC(),
+	}))
+
+	out, err = runScript()
+	require.NoError(t, err, "rollback run output: %s", out)
+
+	link, err := os.Readlink(filepath.Join(f.root, "current"))
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(f.versions, "0.1.0"), filepath.Clean(link))
+
+	_, err = os.Stat(filepath.Join(stateDir, pendingName))
+	assert.True(t, os.IsNotExist(err), "pending must be removed before restart")
+
+	audit, ok := ConsumeAuditMarker(stateDir)
+	require.True(t, ok, "deferred rollback audit must match updater.go schema")
+	assert.Equal(t, proto.UpdateEventRollback, audit.Event)
+	assert.Equal(t, "0.1.0", audit.From)
+	assert.Equal(t, "0.2.0", audit.To)
+	assert.Equal(t, "watchdog deadline exceeded", audit.Reason)
+
+	scOut, err := os.ReadFile(callLog)
+	require.NoError(t, err)
+	assert.Equal(t, "restart "+xncServiceUnit, strings.TrimSpace(string(scOut)))
+
+	// 3. 回滚目标版本目录缺失：退出非 0 且保留 pending（供 24h 兜底重试）。
+	require.NoError(t, os.RemoveAll(filepath.Join(f.versions, "0.1.0")))
+	require.NoError(t, SavePending(stateDir, &PendingUpdate{
+		From:      "0.1.0",
+		To:        "0.2.0",
+		StartedAt: time.Now().UTC(),
+		Deadline:  time.Now().Add(15 * time.Minute).UTC(),
+	}))
+	_, err = runScript()
+	require.Error(t, err)
+	require.FileExists(t, filepath.Join(stateDir, pendingName))
 }
