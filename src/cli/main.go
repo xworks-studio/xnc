@@ -107,7 +107,9 @@ Exit codes:
 		newNodeCmd(), newClusterCmd(), newTokenCmd(),
 		// Auth & info
 		newLoginCmd(), newLogoutCmd(), newRegisterCmd(), newDeregisterCmd(),
-		newWhoamiCmd(), newStatusCmd(), newVersionCmd(),
+		newWhoamiCmd(), newStatusCmd(), newVersionCmd(), newDoctorCmd(),
+		// AI & automation integration
+		newMCPCmd(),
 		// Local machine control
 		newDisplayCmd(), newIddHoldCmd(), newIddProbeCmd(),
 		// Admin & maintenance
