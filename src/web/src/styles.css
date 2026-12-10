@@ -1254,3 +1254,217 @@ td.cell-actions button + button {
   background: var(--accent, #2563eb);
   color: #fff;
 }
+
+/* ============ 工作台扩展样式（Audit / Releases / Monitor / NodeDetail / Terminal） ============ */
+
+.page-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.page-stack h1 {
+  margin-bottom: 0;
+}
+
+.sidebar .nav-section {
+  margin: 12px 20px 4px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.8px;
+  color: var(--text-dim);
+}
+
+.badge-warn {
+  background: rgba(224, 179, 65, 0.16);
+  color: var(--warn);
+}
+
+/* Audit 日志过滤与元数据展开 */
+
+.inline-form {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chip-btn {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+  padding: 3px 10px;
+  border-radius: 12px;
+  font-size: 12px;
+}
+
+.chip-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text);
+}
+
+.chip-btn.active {
+  background: rgba(90, 120, 255, 0.18);
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.meta-cell {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.meta-summary {
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.meta-expand-row td {
+  background: var(--bg-input);
+  padding: 10px 14px;
+}
+
+.meta-json {
+  margin: 0;
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text);
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.pager {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+}
+
+/* Releases 机群版本分布条 */
+
+.dist-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dist-row {
+  display: grid;
+  grid-template-columns: 110px 1fr 160px;
+  align-items: center;
+  gap: 12px;
+}
+
+.dist-ver {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dist-bar-wrap {
+  height: 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.dist-bar {
+  height: 100%;
+  background: var(--accent);
+  min-width: 4px;
+}
+
+.dist-count {
+  text-align: right;
+  white-space: nowrap;
+}
+
+/* Terminal 顶栏壳选择器 */
+
+.term-controls {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.term-shell-picker {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.term-shell-picker select {
+  width: auto;
+  padding: 2px 8px;
+  font-size: 12px;
+}
+
+/* NodeDetail RBAC 提示、Quick Exec 与 Quick File Transfer */
+
+.rbac-hint {
+  background: rgba(224, 179, 65, 0.1);
+  border: 1px solid rgba(224, 179, 65, 0.35);
+  border-radius: 6px;
+  padding: 10px 14px;
+  color: var(--warn);
+  font-size: 13px;
+}
+
+.exec-output {
+  margin: 12px 0 0;
+  padding: 12px 14px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  max-height: 320px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.exec-stderr {
+  color: var(--danger);
+}
+
+.file-transfer-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 16px;
+}
+
+.file-transfer-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.pane-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}

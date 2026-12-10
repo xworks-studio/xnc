@@ -114,4 +114,60 @@ describe("Sidebar", () => {
     await act(async () => {});
     expect(container.textContent).not.toContain("server v");
   });
+
+  it("hides admin nav links (Users/Audit/Releases) for non-admin users", async () => {
+    localStorage.setItem("xnc_token", "t");
+    localStorage.setItem(
+      "xnc_user",
+      JSON.stringify({ id: "u2", email: "op@t.local", display_name: "Op", is_admin: false }),
+    );
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    const r = createRoot(container);
+    root = r;
+    await act(async () => {
+      r.render(createElement(MemoryRouter, null, createElement(AuthProvider, null, createElement(Sidebar))));
+    });
+    await act(async () => {});
+    const links = [...container.querySelectorAll("nav a")].map((a) => a.getAttribute("href"));
+    expect(links).toContain("/nodes");
+    expect(links).toContain("/clusters");
+    expect(links).toContain("/monitor");
+    expect(links).toContain("/download");
+    expect(links).not.toContain("/users");
+    expect(links).not.toContain("/audit");
+    expect(links).not.toContain("/releases");
+  });
+
+  it("shows admin nav links once /api/auth/me hydrates is_admin=true", async () => {
+    localStorage.setItem("xnc_token", "t");
+    localStorage.setItem(
+      "xnc_user",
+      JSON.stringify({ id: "u1", email: "admin@t.local", display_name: "Boss" }),
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/api/auth/me")) {
+          return jsonRes({
+            user: { id: "u1", email: "admin@t.local", display_name: "Boss", is_admin: true },
+          });
+        }
+        return new Response("", { status: 500 });
+      }),
+    );
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    const r = createRoot(container);
+    root = r;
+    await act(async () => {
+      r.render(createElement(MemoryRouter, null, createElement(AuthProvider, null, createElement(Sidebar))));
+    });
+    await act(async () => {});
+    const links = [...container.querySelectorAll("nav a")].map((a) => a.getAttribute("href"));
+    expect(links).toContain("/users");
+    expect(links).toContain("/audit");
+    expect(links).toContain("/releases");
+  });
 });

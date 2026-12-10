@@ -3,14 +3,15 @@ import { Link, NavLink, useNavigate } from "react-router-dom";
 import { useAuth } from "../auth";
 
 /**
- * Sidebar navigation. The Users link is visible to everyone; the API is the
- * single source of truth for admin rights (GET /api/users → 403 for
- * non-admins, surfaced on the Users page itself).
+ * 侧栏导航：普通成员可见 Nodes / Clusters / Monitor / Download；
+ * 仅平台管理员（user.is_admin === true，经 /api/auth/me 同步）展示
+ * Users / Audit / Releases，消除"点进去才吃 403"的意外体验。
  */
 export default function Sidebar() {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
   const [serverVersion, setServerVersion] = useState<string | null>(null);
+  const isAdmin = user?.is_admin === true;
 
   useEffect(() => {
     let cancelled = false;
@@ -41,9 +42,16 @@ export default function Sidebar() {
       <nav>
         <NavLink to="/nodes">Nodes</NavLink>
         <NavLink to="/clusters">Clusters</NavLink>
-        <NavLink to="/users">Users</NavLink>
-        <NavLink to="/download">Download</NavLink>
         <NavLink to="/monitor">Monitor</NavLink>
+        <NavLink to="/download">Download</NavLink>
+        {isAdmin && (
+          <>
+            <div className="nav-section">Admin</div>
+            <NavLink to="/users">Users</NavLink>
+            <NavLink to="/audit">Audit</NavLink>
+            <NavLink to="/releases">Releases</NavLink>
+          </>
+        )}
       </nav>
       <div className="side-foot">
         {serverVersion && <div className="dim server-version">server v{serverVersion}</div>}

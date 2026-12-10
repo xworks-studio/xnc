@@ -11,6 +11,15 @@ import {
   truncateUtf8,
   ClipAssembler,
 } from "../lib/rtvInput";
+import {
+  computeHudRates,
+  describeControlState,
+  formatMbps,
+  formatPktRate,
+  ZERO_HUD_RATES,
+  type HudCounterSnapshot,
+  type HudRates,
+} from "../lib/rtv/hudStats";
 
 /**
  * RTV desktop viewer (2026-09-08 rebuild): WebTransport 主路 + WebSocket
@@ -159,13 +168,14 @@ export default function DesktopLive() {
     holder: string;
     name: string;
   } | null>(null);
+  const [selfSessionId, setSelfSessionId] = useState("");
   const selfSessionRef = useRef("");
   const [inputOn, setInputOn] = useState(false);
   const [statsOpen, setStatsOpen] = useState(false);
   const [isFs, setIsFs] = useState(false);
   const [hud, setHud] = useState<WorkerStats | null>(null);
-  // 每秒差分速率（worker 计数器为累计值）
-  const [rates, setRates] = useState({ mbps: 0, pktRate: 0, fps: 0 });
+  // 按真实经过时间做滑动差分速率（由 lib/rtv/hudStats 计算）
+  const [rates, setRates] = useState<HudRates>(ZERO_HUD_RATES);
   const [rttMs, setRttMs] = useState<number | null>(null);
   const [e2eMs, setE2eMs] = useState<number | null>(null);
   const [logLines, setLogLines] = useState<string[]>([]);
@@ -209,7 +219,7 @@ export default function DesktopLive() {
   const retryRef = useRef(0);
   // 烧尽 re-POST 已用轮数（跨 epoch 存活；手动“重新连接”清零）
   const repostRef = useRef(0);
-  const prevStatsRef = useRef<WorkerStats | null>(null);
+  const prevStatsRef = useRef<HudCounterSnapshot | null>(null);
   const rttRef = useRef(0);
   // RTT/时钟偏差平滑（含 QoS 反馈与 e2e 校正，见 SMOOTH_WIN 注释）。
   // 窗口存 {rtt, off} 成对样本：偏差取最低延迟样本（NTP 惯例——最优
@@ -547,17 +557,16 @@ export default function DesktopLive() {
           case "stats":
             workerStats = m;
             setHud(m);
-            // 每秒差分（计数器均为累计值）
+            // 按真实经过时间做滑动差分（规避采样间隔漂移与重连计数归零）
             {
-              const prev = prevStatsRef.current;
-              if (prev) {
-                setRates({
-                  mbps: ((m.bytes - prev.bytes) * 8) / 1e6,
-                  pktRate: m.pkts - prev.pkts,
-                  fps: m.decoded - prev.decoded,
-                });
-              }
-              prevStatsRef.current = m;
+              const snap: HudCounterSnapshot = {
+                pkts: m.pkts,
+                bytes: m.bytes,
+                decoded: m.decoded,
+                timestampMs: performance.now(),
+              };
+              setRates(computeHudRates(prevStatsRef.current, snap));
+              prevStatsRef.current = snap;
             }
             break;
           case "decoderError":
@@ -702,12 +711,14 @@ export default function DesktopLive() {
     };
 
     const run = async () => {
+      prevStatsRef.current = null;
       const resp = await api<DesktopOpenResp>(
         `/api/nodes/${encodeURIComponent(nodeId)}/desktop`,
         { method: "POST", body: "{}" },
       );
       // lease.granted 仅是创建时刻的被动授予提示；实时归属以 controlState 为准
       selfSessionRef.current = resp.sessionId;
+      setSelfSessionId(resp.sessionId);
       const wanted = new URLSearchParams(location.search).get("transport");
       const sep = (u: string) => (u.includes("?") ? "&" : "?");
       const withToken = (u: string) =>
@@ -863,9 +874,10 @@ export default function DesktopLive() {
     };
   };
 
-  const controlSelf = control !== null && control.holder === selfSessionRef.current;
+  const controlSelf = control !== null && selfSessionId !== "" && control.holder === selfSessionId;
   const controlOther =
-    control !== null && control.holder !== "" && control.holder !== selfSessionRef.current;
+    control !== null && control.holder !== "" && control.holder !== selfSessionId;
+  const controlDisplay = describeControlState(control, selfSessionId, inputOn);
   const inputAllowed = inputOn && controlSelf;
   const sendMouse = (kind: string, extra: Record<string, unknown>) => {
     if (!inputAllowed) return;
@@ -1042,11 +1054,12 @@ export default function DesktopLive() {
           {phase === "hostOffline" && (
             <span className="dt-chip bad">○ 主机离线</span>
           )}
-          {controlOther && (
-            <span className="dt-chip warn" title="其他用户持有控制权">
-              控制权：{control?.name || "其他用户"}
-            </span>
-          )}
+          <span
+            className={`dt-chip${controlDisplay.tone ? ` ${controlDisplay.tone}` : ""}`}
+            title={controlDisplay.detail}
+          >
+            {controlDisplay.label}
+          </span>
           <span
             className="dt-chip dt-chip-num"
             title="控制环往返（心跳测得，窗口最低基线——突发排队不抬高显示）"
@@ -1054,9 +1067,17 @@ export default function DesktopLive() {
             rtt {rttMs === null ? "–" : `${Math.round(rttMs)}ms`}
           </span>
           {phase === "live" && (
-            <span className="dt-chip dt-chip-num" title="解码帧率（每秒差分）">
-              {rates.fps} fps
-            </span>
+            <>
+              <span className="dt-chip dt-chip-num" title="解码帧率（滑动时间差分）">
+                {rates.fps} fps
+              </span>
+              <span className="dt-chip dt-chip-num" title="实时码率（滑动时间差分）">
+                {formatMbps(rates.mbps)}
+              </span>
+              <span className="dt-chip dt-chip-num" title="实时收包速率（滑动时间差分）">
+                {formatPktRate(rates.pktRate)}
+              </span>
+            </>
           )}
           <span
             className="dt-chip dt-chip-num"
@@ -1218,14 +1239,20 @@ export default function DesktopLive() {
               <div className="k">区域</div>
               <div className="v">{regionLabel(relayRegion)}</div>
             </div>
+            <div className="dt-m">
+              <div className="k">控制权状态</div>
+              <div className="v" title={controlDisplay.detail}>
+                {controlDisplay.label.replace(/^控制：/, "")}
+              </div>
+            </div>
             <div className="dt-mgrid">
               <div className="dt-m">
                 <div className="k">码率</div>
-                <div className="v">{rates.mbps.toFixed(2)} Mbps</div>
+                <div className="v">{formatMbps(rates.mbps)}</div>
               </div>
               <div className="dt-m">
                 <div className="k">收包</div>
-                <div className="v">{rates.pktRate} /s</div>
+                <div className="v">{formatPktRate(rates.pktRate)}</div>
               </div>
               <div className="dt-m">
                 <div className="k">解码帧率</div>

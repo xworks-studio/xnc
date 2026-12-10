@@ -4,13 +4,14 @@ import { Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { api, APIError } from "../api";
-import type { NodeDTO } from "../types";
+import { shellOptionsForPlatform, toWsUrl } from "../lib/sessionUtils";
+import type { NodeDTO, SessionStartResponse } from "../types";
 
 /**
  * Web terminal: xterm.js attached to a shell session WebSocket.
  *
  * Flow (spec §52, unified session design §3.2 — zero protocol changes):
- * 1. POST /api/nodes/{id}/shell {cols, rows} → 202 {websocketUrl, ...}
+ * 1. POST /api/nodes/{id}/shell {cols, rows, shell?} → 202 {websocketUrl, ...}
  * 2. WS to that URL (relative → same-origin ws/wss). binaryType = arraybuffer.
  * 3. Binary frames = raw VT bytes both ways: pty output → term.write(),
  *    keystrokes → TextEncoder → ws.send() (binary).
@@ -21,15 +22,6 @@ import type { NodeDTO } from "../types";
  * RBAC: viewer gets 403 FORBIDDEN on POST /shell → "permission denied";
  * node without a control connection → 409 NODE_OFFLINE → "node offline".
  */
-
-/** POST /api/nodes/{id}/shell 202 response. */
-interface ShellStartResponse {
-  sessionId: string;
-  token: string;
-  expiresAt: string;
-  /** Relative: /api/session/{id}?token=... */
-  websocketUrl: string;
-}
 
 /** Shell session WS text-frame envelope ({type, payload}). */
 interface SessionFrame {
@@ -46,30 +38,25 @@ const INITIAL_ROWS = 30;
 
 const DISCONNECTED = "\r\n\x1b[90m[xnc] disconnected\x1b[0m\r\n";
 
-/** The server returns a relative websocketUrl; make it absolute against the
- * current origin (ws in dev via the Vite proxy, wss behind https). */
-function toWsUrl(url: string): string {
-  if (url.startsWith("ws://") || url.startsWith("wss://")) return url;
-  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  return `${proto}//${window.location.host}${url}`;
-}
-
 export default function TerminalPage() {
   const { id } = useParams<{ id: string }>();
   const containerRef = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState<ConnState>("connecting");
   const [shell, setShell] = useState<string | null>(null);
+  const [selectedShell, setSelectedShell] = useState<string>("auto");
   const [nodeName, setNodeName] = useState<string | null>(null);
+  const [nodePlatform, setNodePlatform] = useState<string | undefined>(undefined);
   const [startError, setStartError] = useState<string | null>(null);
   const [reconnectKey, setReconnectKey] = useState(0);
 
-  // Node name for the status bar (best-effort — viewers can read nodes too;
-  // on failure the bar falls back to the node id).
+  // 拉取节点名称与平台（平台决定顶栏 shell 选项词表；失败回落 id 与 Windows 词表）。
   useEffect(() => {
     let alive = true;
     api<NodeDTO>(`/api/nodes/${id}`)
       .then((n) => {
-        if (alive) setNodeName(n.name);
+        if (!alive) return;
+        setNodeName(n.name);
+        setNodePlatform(n.platform);
       })
       .catch(() => {
         /* status bar falls back to the node id */
@@ -106,9 +93,17 @@ export default function TerminalPage() {
       ws.send(JSON.stringify({ type: "SHELL_RESIZE", payload: { cols, rows } }));
     };
 
-    api<ShellStartResponse>(`/api/nodes/${id}/shell`, {
+    const reqBody: { cols: number; rows: number; shell?: string } = {
+      cols: INITIAL_COLS,
+      rows: INITIAL_ROWS,
+    };
+    if (selectedShell !== "auto") {
+      reqBody.shell = selectedShell;
+    }
+
+    api<SessionStartResponse>(`/api/nodes/${id}/shell`, {
       method: "POST",
-      body: JSON.stringify({ cols: INITIAL_COLS, rows: INITIAL_ROWS }),
+      body: JSON.stringify(reqBody),
     })
       .then((res) => {
         if (disposed) return;
@@ -204,25 +199,63 @@ export default function TerminalPage() {
       ws?.close();
       term?.dispose();
     };
-  }, [id, reconnectKey]);
+  }, [id, selectedShell, reconnectKey]);
+
+  const shellOptions = shellOptionsForPlatform(nodePlatform);
+
+  function triggerReconnect(nextShell?: string) {
+    setStartError(null);
+    setShell(null);
+    setStatus("connecting");
+    if (nextShell !== undefined) {
+      setSelectedShell(nextShell);
+    } else {
+      setReconnectKey((k) => k + 1);
+    }
+  }
 
   return (
     <div className="term-page">
       <div className="term-statusbar">
         <span className="term-node">{nodeName ?? id}</span>
-        <span className={`term-conn term-conn-${status}`}>
-          {status === "connected" && shell ? `${status} · ${shell}` : status}
-        </span>
-        {status === "disconnected" && !startError && (
-          <button className="btn btn-sm" onClick={() => setReconnectKey(k => k + 1)}>
-            Reconnect
-          </button>
-        )}
+        <div className="term-controls">
+          <label className="term-shell-picker">
+            <span className="dim">Shell</span>
+            <select
+              aria-label="Shell"
+              value={selectedShell}
+              onChange={(e) => triggerReconnect(e.target.value)}
+            >
+              {shellOptions.map((opt) => (
+                <option key={opt} value={opt}>
+                  {opt}
+                </option>
+              ))}
+            </select>
+          </label>
+          <span className={`term-conn term-conn-${status}`}>
+            {status === "connected" && shell ? `${status} · ${shell}` : status}
+          </span>
+          {status === "disconnected" && !startError && (
+            <button
+              type="button"
+              className="secondary small"
+              onClick={() => triggerReconnect()}
+            >
+              Reconnect
+            </button>
+          )}
+        </div>
       </div>
       {startError ? (
         <div className="term-error form-error" role="alert">
           {startError}
-          <button className="btn btn-sm" style={{ marginLeft: 12 }} onClick={() => setReconnectKey(k => k + 1)}>
+          <button
+            type="button"
+            className="secondary small"
+            style={{ marginLeft: 12 }}
+            onClick={() => triggerReconnect()}
+          >
             Retry
           </button>
         </div>

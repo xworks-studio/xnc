@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { api } from "../api";
+import { useAuth } from "../auth";
 import Modal from "../components/Modal";
 import StatusBadge from "../components/StatusBadge";
 import type { ClusterDTO, NodeDTO } from "../types";
@@ -25,6 +26,8 @@ function lastSeen(iso: string | null): string {
  * （admin-only，两步确认）。10s 自动刷新与 cluster 过滤不变。
  */
 export default function Nodes() {
+  const { user } = useAuth();
+  const isAdmin = user?.is_admin === true;
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   // The API's clusterId query param accepts the cluster name or UUID.
@@ -34,7 +37,11 @@ export default function Nodes() {
   const [nodes, setNodes] = useState<NodeDTO[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [isAdmin, setIsAdmin] = useState(false);
+
+  // 客户端组合过滤（名称/主机名/agent 版本搜索 + 平台 + 状态）
+  const [query, setQuery] = useState("");
+  const [platformFilter, setPlatformFilter] = useState<"" | "windows" | "linux">("");
+  const [statusFilter, setStatusFilter] = useState<"" | NodeDTO["status"]>("");
 
   // Manage 对话框状态。
   const [target, setTarget] = useState<NodeDTO | null>(null);
@@ -56,9 +63,12 @@ export default function Nodes() {
   }, [cluster]);
 
   useEffect(() => {
-    void load();
-    const timer = setInterval(() => void load(), REFRESH_MS);
-    return () => clearInterval(timer);
+    const init = window.setTimeout(() => void load(), 0);
+    const timer = window.setInterval(() => void load(), REFRESH_MS);
+    return () => {
+      window.clearTimeout(init);
+      window.clearInterval(timer);
+    };
   }, [load]);
 
   useEffect(() => {
@@ -67,12 +77,29 @@ export default function Nodes() {
       .catch(() => {
         // Filter dropdown stays empty; the node table itself still renders.
       });
-    api<{ user: { is_admin?: boolean } }>("/api/auth/me")
-      .then((me) => setIsAdmin(me.user.is_admin === true))
-      .catch(() => {
-        // 非 admin 视图只是少一个删除按钮，不影响其余功能。
-      });
   }, []);
+
+  const filteredNodes = useMemo(() => {
+    if (!nodes) return null;
+    const q = query.trim().toLowerCase();
+    return nodes.filter((n) => {
+      if (platformFilter) {
+        const plat = n.platform === "linux" ? "linux" : "windows";
+        if (plat !== platformFilter) return false;
+      }
+      if (statusFilter && n.status !== statusFilter) return false;
+      if (q) {
+        const match =
+          n.name.toLowerCase().includes(q) ||
+          n.hostname.toLowerCase().includes(q) ||
+          n.agent_version.toLowerCase().includes(q);
+        if (!match) return false;
+      }
+      return true;
+    });
+  }, [nodes, query, platformFilter, statusFilter]);
+
+  const hasClientFilter = Boolean(query.trim() || platformFilter || statusFilter);
 
   function onFilterChange(value: string) {
     setSearchParams(value ? { cluster: value } : {});
@@ -187,7 +214,18 @@ export default function Nodes() {
   return (
     <div>
       <h1>Nodes</h1>
-      <div className="toolbar">
+      <div className="toolbar" style={{ flexWrap: "wrap" }}>
+        <label className="inline-label">
+          Search
+          <input
+            className="search-box"
+            type="search"
+            placeholder="Name, hostname, version…"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            aria-label="Search nodes"
+          />
+        </label>
         <label className="inline-label">
           Cluster
           <select value={cluster} onChange={(e) => onFilterChange(e.target.value)}>
@@ -199,11 +237,40 @@ export default function Nodes() {
             ))}
           </select>
         </label>
-        {nodes && <span className="dim">{nodes.length} node{nodes.length === 1 ? "" : "s"}</span>}
+        <label className="inline-label">
+          Platform
+          <select
+            value={platformFilter}
+            onChange={(e) => setPlatformFilter(e.target.value as "" | "windows" | "linux")}
+          >
+            <option value="">All platforms</option>
+            <option value="windows">Windows</option>
+            <option value="linux">Linux</option>
+          </select>
+        </label>
+        <label className="inline-label">
+          Status
+          <select
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value as "" | NodeDTO["status"])}
+          >
+            <option value="">All statuses</option>
+            <option value="online">Online</option>
+            <option value="offline">Offline</option>
+            <option value="disabled">Disabled</option>
+          </select>
+        </label>
+        {nodes && filteredNodes && (
+          <span className="dim">
+            {hasClientFilter
+              ? `${filteredNodes.length} of ${nodes.length} node${nodes.length === 1 ? "" : "s"}`
+              : `${nodes.length} node${nodes.length === 1 ? "" : "s"}`}
+          </span>
+        )}
       </div>
       {error && <div className="form-error" role="alert">{error}</div>}
       {notice && <div className="notice" role="status">{notice}</div>}
-      {nodes && (
+      {filteredNodes && (
         <div className="card flush">
           <table>
             <thead>
@@ -218,7 +285,7 @@ export default function Nodes() {
               </tr>
             </thead>
             <tbody>
-              {nodes.map((n) => (
+              {filteredNodes.map((n) => (
                 <tr
                   key={n.id}
                   className="clickable"
@@ -239,7 +306,11 @@ export default function Nodes() {
               ))}
             </tbody>
           </table>
-          {nodes.length === 0 && <div className="empty">No nodes.</div>}
+          {filteredNodes.length === 0 && (
+            <div className="empty">
+              {hasClientFilter ? "No nodes match your filters." : "No nodes."}
+            </div>
+          )}
         </div>
       )}
 

@@ -1,14 +1,18 @@
 import { useState, type FormEvent } from "react";
+import { useNavigate } from "react-router-dom";
 import { api } from "../api";
 import { useAuth } from "../auth";
+import Modal from "../components/Modal";
 import type { UserDTO } from "../types";
 
 /**
- * 个人信息页（设计 §3.3）：账号卡（email 只读 + display_name 自助修改）
- * 与改密卡（current/new/confirm）。改密成功不登出——JWT 保持有效。
+ * 个人信息页（设计 §3.3）：账号卡（email 只读 + display_name 自助修改）、
+ * 改密卡（current/new/confirm；改密成功不登出）与全设备登出卡
+ * （POST /api/auth/revoke-sessions，带二次确认弹窗）。
  */
 export default function Profile() {
-  const { user, updateUser } = useAuth();
+  const { user, updateUser, logout } = useAuth();
+  const navigate = useNavigate();
   const [displayName, setDisplayName] = useState(user?.display_name ?? "");
   const [savingName, setSavingName] = useState(false);
   const [nameNotice, setNameNotice] = useState("");
@@ -20,6 +24,10 @@ export default function Profile() {
   const [savingPw, setSavingPw] = useState(false);
   const [pwNotice, setPwNotice] = useState("");
   const [pwError, setPwError] = useState("");
+
+  const [confirmRevoke, setConfirmRevoke] = useState(false);
+  const [revoking, setRevoking] = useState(false);
+  const [revokeError, setRevokeError] = useState("");
 
   async function saveProfile(e: FormEvent) {
     e.preventDefault();
@@ -72,15 +80,31 @@ export default function Profile() {
     }
   }
 
+  async function revokeAllSessions() {
+    setRevoking(true);
+    setRevokeError("");
+    try {
+      await api<void>("/api/auth/revoke-sessions", { method: "POST" });
+      setConfirmRevoke(false);
+      logout();
+      navigate("/login");
+    } catch (err) {
+      setRevokeError(err instanceof Error ? err.message : String(err));
+      setConfirmRevoke(false);
+    } finally {
+      setRevoking(false);
+    }
+  }
+
   if (!user) return null; // LoginGuard 兜底，类型收窄
 
   return (
-    <div>
+    <div className="page-stack">
       <h1>Profile</h1>
 
       <section className="card">
         <h2>Account</h2>
-        <dl className="detail-grid">
+        <dl className="detail-grid" style={{ marginBottom: 14 }}>
           <dt>Email</dt>
           <dd>{user.email}</dd>
         </dl>
@@ -142,6 +166,61 @@ export default function Profile() {
           {pwError && <span className="form-error">{pwError}</span>}
         </form>
       </section>
+
+      <section className="card">
+        <h2>Sessions</h2>
+        <p className="dim" style={{ marginTop: 0, marginBottom: 12, fontSize: 13 }}>
+          Sign out all active web browsers and CLI logins for your account, including this session.
+        </p>
+        <button
+          type="button"
+          className="danger"
+          disabled={revoking}
+          onClick={() => {
+            setRevokeError("");
+            setConfirmRevoke(true);
+          }}
+        >
+          Sign out all devices
+        </button>
+        {revokeError && (
+          <div className="form-error" role="alert" style={{ marginTop: 10 }}>
+            {revokeError}
+          </div>
+        )}
+      </section>
+
+      {confirmRevoke && (
+        <Modal
+          title="Sign out all devices?"
+          onClose={() => !revoking && setConfirmRevoke(false)}
+          footer={
+            <>
+              <button
+                type="button"
+                className="secondary"
+                disabled={revoking}
+                onClick={() => setConfirmRevoke(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="danger"
+                disabled={revoking}
+                onClick={() => void revokeAllSessions()}
+              >
+                {revoking ? "Signing out…" : "Confirm sign out"}
+              </button>
+            </>
+          }
+        >
+          <p className="dim" style={{ margin: 0 }}>
+            All active JWT tokens (web and CLI) for <strong>{user.email}</strong> will be
+            revoked immediately. You will need to sign in again.
+          </p>
+        </Modal>
+      )}
     </div>
   );
 }

@@ -1,28 +1,98 @@
-import { Fragment, useCallback, useEffect, useState, type ReactNode } from "react";
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from "react";
 import { Link, useParams } from "react-router-dom";
 import { api, APIError } from "../api";
-import type { NodeDTO } from "../types";
 import StatusBadge from "../components/StatusBadge";
+import {
+  basenameOfPath,
+  formatBytes,
+  sha256Hex,
+  shellOptionsForPlatform,
+  toWsUrl,
+} from "../lib/sessionUtils";
 import { formatRelativeTime } from "../reltime";
+import type { ClusterDTO, NodeDTO, SessionStartResponse } from "../types";
+
+const FILE_CHUNK_SIZE = 64 * 1024;
+const FILE_MAX_BYTES = 256 * 1024 * 1024;
+const WS_HIGH_WATER = 4 * 1024 * 1024;
+
+interface ExecOutputChunk {
+  stream: "stdout" | "stderr";
+  text: string;
+}
+
+interface ExecResultPayload {
+  exitCode: number | null;
+  timedOut?: boolean;
+  durationMs?: number;
+  code?: string;
+  truncated?: boolean;
+}
+
+interface FileBeginPayload {
+  size?: number;
+}
+
+interface FileResultPayload {
+  bytes?: number;
+  sha256?: string;
+  ok?: boolean;
+}
+
+interface FileErrorPayload {
+  code?: string;
+  message?: string;
+}
 
 /**
- * Node detail: info card + actions.
- * - Terminal → web terminal for this node.
- * - Live Desktop → RTV 实时画面：浏览器内直接观看/操作本机屏幕（/desktop/:id）。
- * - Windows RDP → 原生远程桌面会话：`xnc rdp` 经隧道拉起 mstsc（完整
- *   Windows 登录会话）。Web 只展示命令（spec §52，RDP 是 CLI 特性）。
- *   两个入口刻意命名区分：Live Desktop = 浏览器画面，Windows RDP = mstsc。
- * - Disable/Enable → POST admin endpoints, owner-only server-side. 403 is
- *   rendered as "permission denied" (viewer/operator keeps the buttons but
- *   the server rejects them).
+ * 节点详情与快捷工作台：
+ * - 零意外 RBAC：拉取 /api/clusters 判定当前用户在该集群的角色；
+ *   非 owner 隐藏 Disable/Enable；viewer 禁用 Terminal / Live Desktop /
+ *   Quick Exec / Quick File 并给出明确提示。
+ * - Quick Exec：经 POST /api/nodes/{id}/exec + WS 二进制流（0x01 stdout /
+ *   0x02 stderr）+ EXEC_RESULT 终态徽章实时回显输出。
+ * - Quick File Transfer：浏览器端 SHA-256 + 64KiB 分块上传与流式下载落盘。
  */
 export default function NodeDetail() {
   const { id } = useParams<{ id: string }>();
   const [node, setNode] = useState<NodeDTO | null>(null);
+  const [clusters, setClusters] = useState<ClusterDTO[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [showRdp, setShowRdp] = useState(false);
+
+  // Quick Exec 状态
+  const [execShell, setExecShell] = useState("auto");
+  const [execCommand, setExecCommand] = useState("");
+  const [execRunning, setExecRunning] = useState(false);
+  const [execChunks, setExecChunks] = useState<ExecOutputChunk[]>([]);
+  const [execResult, setExecResult] = useState<ExecResultPayload | null>(null);
+  const [execError, setExecError] = useState<string | null>(null);
+  const execWsRef = useRef<WebSocket | null>(null);
+
+  // Quick File Upload 状态
+  const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const [uploadPath, setUploadPath] = useState("");
+  const [uploadBusy, setUploadBusy] = useState(false);
+  const [uploadStatus, setUploadStatus] = useState<string | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const uploadWsRef = useRef<WebSocket | null>(null);
+
+  // Quick File Download 状态
+  const [downloadPath, setDownloadPath] = useState("");
+  const [downloadBusy, setDownloadBusy] = useState(false);
+  const [downloadStatus, setDownloadStatus] = useState<string | null>(null);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
+  const downloadWsRef = useRef<WebSocket | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -34,11 +104,39 @@ export default function NodeDetail() {
   }, [id]);
 
   useEffect(() => {
-    void load();
+    const init = window.setTimeout(() => void load(), 0);
+    return () => window.clearTimeout(init);
   }, [load]);
 
+  // 拉取集群角色列表用于零意外 RBAC 门控（失败时保持 null，不阻断页面主体）。
+  useEffect(() => {
+    let alive = true;
+    api<ClusterDTO[]>("/api/clusters")
+      .then((list) => {
+        if (alive) setClusters(list);
+      })
+      .catch(() => {
+        if (alive) setClusters([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // 组件卸载时关闭残留会话 WS。
+  useEffect(() => {
+    return () => {
+      execWsRef.current?.close();
+      uploadWsRef.current?.close();
+      downloadWsRef.current?.close();
+    };
+  }, []);
+
   async function toggleDisabled(enable: boolean) {
-    if (!enable && !window.confirm(`Disable ${node?.name ?? "this node"}? All sessions will be blocked.`)) {
+    if (
+      !enable &&
+      !window.confirm(`Disable ${node?.name ?? "this node"}? All sessions will be blocked.`)
+    ) {
       return;
     }
     setBusy(true);
@@ -59,19 +157,357 @@ export default function NodeDetail() {
     }
   }
 
+  function stopExec() {
+    execWsRef.current?.close();
+    execWsRef.current = null;
+    setExecRunning(false);
+  }
+
+  async function onRunExec(e: FormEvent) {
+    e.preventDefault();
+    if (!id || !execCommand.trim() || execRunning) return;
+    execWsRef.current?.close();
+    setExecRunning(true);
+    setExecChunks([]);
+    setExecResult(null);
+    setExecError(null);
+
+    const body: { command: string; shell?: string } = { command: execCommand };
+    if (execShell !== "auto") body.shell = execShell;
+
+    try {
+      const res = await api<SessionStartResponse>(`/api/nodes/${id}/exec`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      const ws = new WebSocket(toWsUrl(res.websocketUrl));
+      ws.binaryType = "arraybuffer";
+      execWsRef.current = ws;
+
+      const decOut = new TextDecoder("utf-8");
+      const decErr = new TextDecoder("utf-8");
+      let settled = false;
+
+      const appendChunk = (stream: "stdout" | "stderr", text: string) => {
+        if (!text) return;
+        setExecChunks((prev) => {
+          const last = prev[prev.length - 1];
+          if (last && last.stream === stream) {
+            return [...prev.slice(0, -1), { stream, text: last.text + text }];
+          }
+          return [...prev, { stream, text }];
+        });
+      };
+
+      ws.onmessage = (ev: MessageEvent) => {
+        if (typeof ev.data === "string") {
+          let frame: { type?: string; payload?: Record<string, unknown> };
+          try {
+            frame = JSON.parse(ev.data) as { type?: string; payload?: Record<string, unknown> };
+          } catch {
+            return;
+          }
+          if (frame.type === "EXEC_RESULT") {
+            settled = true;
+            // 冲刷流式 UTF-8 解码器尾部残留字节。
+            appendChunk("stdout", decOut.decode());
+            appendChunk("stderr", decErr.decode());
+            const p = (frame.payload ?? {}) as unknown as ExecResultPayload;
+            setExecResult(p);
+            setExecRunning(false);
+          } else if (frame.type === "ERROR") {
+            settled = true;
+            setExecError(
+              String(frame.payload?.message ?? frame.payload?.code ?? "exec failed"),
+            );
+            setExecRunning(false);
+          }
+        } else {
+          const bytes = new Uint8Array(ev.data as ArrayBuffer);
+          if (bytes.byteLength < 2) return;
+          const prefix = bytes[0];
+          const payload = bytes.subarray(1);
+          if (prefix === 0x01) {
+            appendChunk("stdout", decOut.decode(payload, { stream: true }));
+          } else if (prefix === 0x02) {
+            appendChunk("stderr", decErr.decode(payload, { stream: true }));
+          }
+        }
+      };
+
+      ws.onerror = () => {
+        if (!settled) {
+          setExecError("WebSocket connection error");
+        }
+      };
+
+      ws.onclose = () => {
+        if (execWsRef.current === ws) execWsRef.current = null;
+        if (!settled) {
+          appendChunk("stdout", decOut.decode());
+          appendChunk("stderr", decErr.decode());
+        }
+        setExecRunning(false);
+      };
+    } catch (err) {
+      setExecRunning(false);
+      if (err instanceof APIError && err.code === "FORBIDDEN") {
+        setExecError("permission denied — operator role required");
+      } else if (err instanceof APIError && err.code === "NODE_OFFLINE") {
+        setExecError("node offline");
+      } else {
+        setExecError(err instanceof Error ? err.message : "exec failed");
+      }
+    }
+  }
+
+  async function onUpload(e: FormEvent) {
+    e.preventDefault();
+    if (!id || !uploadFile || !uploadPath.trim() || uploadBusy) return;
+    if (uploadFile.size <= 0 || uploadFile.size > FILE_MAX_BYTES) {
+      setUploadError("File size must be between 1 B and 256 MB");
+      return;
+    }
+
+    uploadWsRef.current?.close();
+    setUploadBusy(true);
+    setUploadError(null);
+    setUploadStatus("Hashing file…");
+
+    try {
+      const buf = await uploadFile.arrayBuffer();
+      const sha256 = await sha256Hex(buf);
+      setUploadStatus("Starting upload session…");
+      const res = await api<SessionStartResponse>(`/api/nodes/${id}/files/upload`, {
+        method: "POST",
+        body: JSON.stringify({
+          path: uploadPath.trim(),
+          size: buf.byteLength,
+          sha256,
+        }),
+      });
+
+      const ws = new WebSocket(toWsUrl(res.websocketUrl));
+      ws.binaryType = "arraybuffer";
+      uploadWsRef.current = ws;
+      let done = false;
+
+      ws.onopen = () => {
+        void (async () => {
+          const view = new Uint8Array(buf);
+          let sent = 0;
+          while (sent < view.byteLength) {
+            if (ws.readyState !== WebSocket.OPEN) return;
+            // 背压节流：避免大文件一次性塞满浏览器发送缓冲区。
+            while (ws.bufferedAmount > WS_HIGH_WATER) {
+              if (ws.readyState !== WebSocket.OPEN) return;
+              await new Promise((r) => window.setTimeout(r, 20));
+            }
+            const end = Math.min(sent + FILE_CHUNK_SIZE, view.byteLength);
+            ws.send(view.subarray(sent, end));
+            sent = end;
+            const pct = Math.round((sent / view.byteLength) * 100);
+            setUploadStatus(`Uploading… ${pct}% (${formatBytes(sent)} / ${formatBytes(view.byteLength)})`);
+          }
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: "FILE_EOF" }));
+            setUploadStatus("Verifying checksum on node…");
+          }
+        })();
+      };
+
+      ws.onmessage = (ev: MessageEvent) => {
+        if (typeof ev.data !== "string") return;
+        let frame: { type?: string; payload?: Record<string, unknown> };
+        try {
+          frame = JSON.parse(ev.data) as { type?: string; payload?: Record<string, unknown> };
+        } catch {
+          return;
+        }
+        if (frame.type === "FILE_RESULT") {
+          done = true;
+          const p = (frame.payload ?? {}) as unknown as FileResultPayload;
+          if (p.ok === false) {
+            setUploadError("Upload verification failed (checksum mismatch)");
+            setUploadStatus(null);
+          } else {
+            const shortSha = (p.sha256 ?? sha256).slice(0, 12);
+            setUploadStatus(
+              `Uploaded ${formatBytes(p.bytes ?? buf.byteLength)} (sha256 ${shortSha}…)`,
+            );
+          }
+          setUploadBusy(false);
+          ws.close();
+        } else if (frame.type === "FILE_ERROR" || frame.type === "ERROR") {
+          done = true;
+          const p = (frame.payload ?? {}) as unknown as FileErrorPayload;
+          const msg = p.message ? `${p.code ?? "ERROR"}: ${p.message}` : (p.code ?? "upload failed");
+          setUploadError(msg);
+          setUploadStatus(null);
+          setUploadBusy(false);
+          ws.close();
+        }
+      };
+
+      ws.onerror = () => {
+        if (!done) {
+          setUploadError("Upload WebSocket error");
+          setUploadStatus(null);
+        }
+      };
+
+      ws.onclose = () => {
+        if (uploadWsRef.current === ws) uploadWsRef.current = null;
+        if (!done) {
+          setUploadError((prev) => prev ?? "Upload connection closed unexpectedly");
+          setUploadStatus(null);
+        }
+        setUploadBusy(false);
+      };
+    } catch (err) {
+      setUploadBusy(false);
+      setUploadStatus(null);
+      setUploadError(err instanceof Error ? err.message : "upload failed");
+    }
+  }
+
+  async function onDownload(e: FormEvent) {
+    e.preventDefault();
+    const targetPath = downloadPath.trim();
+    if (!id || !targetPath || downloadBusy) return;
+
+    downloadWsRef.current?.close();
+    setDownloadBusy(true);
+    setDownloadError(null);
+    setDownloadStatus("Starting download session…");
+
+    try {
+      const res = await api<SessionStartResponse>(`/api/nodes/${id}/files/download`, {
+        method: "POST",
+        body: JSON.stringify({ path: targetPath }),
+      });
+
+      const ws = new WebSocket(toWsUrl(res.websocketUrl));
+      ws.binaryType = "arraybuffer";
+      downloadWsRef.current = ws;
+
+      const chunks: ArrayBuffer[] = [];
+      let received = 0;
+      let expectedSize = 0;
+      let done = false;
+
+      ws.onmessage = (ev: MessageEvent) => {
+        if (typeof ev.data === "string") {
+          let frame: { type?: string; payload?: Record<string, unknown> };
+          try {
+            frame = JSON.parse(ev.data) as { type?: string; payload?: Record<string, unknown> };
+          } catch {
+            return;
+          }
+          if (frame.type === "FILE_BEGIN") {
+            const p = (frame.payload ?? {}) as unknown as FileBeginPayload;
+            expectedSize = typeof p.size === "number" ? p.size : 0;
+            setDownloadStatus(
+              expectedSize > 0
+                ? `Downloading… 0% (0 B / ${formatBytes(expectedSize)})`
+                : "Downloading…",
+            );
+          } else if (frame.type === "FILE_RESULT") {
+            done = true;
+            const p = (frame.payload ?? {}) as unknown as FileResultPayload;
+            if (p.ok === false) {
+              setDownloadError("Download failed checksum verification");
+              setDownloadStatus(null);
+            } else {
+              const blob = new Blob(chunks, { type: "application/octet-stream" });
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement("a");
+              a.href = url;
+              a.download = basenameOfPath(targetPath);
+              document.body.appendChild(a);
+              a.click();
+              a.remove();
+              window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+              const shortSha = p.sha256 ? ` · sha256 ${p.sha256.slice(0, 12)}…` : "";
+              setDownloadStatus(
+                `Downloaded ${formatBytes(p.bytes ?? received)}${shortSha}`,
+              );
+            }
+            setDownloadBusy(false);
+            ws.close();
+          } else if (frame.type === "FILE_ERROR" || frame.type === "ERROR") {
+            done = true;
+            const p = (frame.payload ?? {}) as unknown as FileErrorPayload;
+            const msg = p.message
+              ? `${p.code ?? "ERROR"}: ${p.message}`
+              : (p.code ?? "download failed");
+            setDownloadError(msg);
+            setDownloadStatus(null);
+            setDownloadBusy(false);
+            ws.close();
+          }
+        } else {
+          const ab = ev.data as ArrayBuffer;
+          chunks.push(ab);
+          received += ab.byteLength;
+          if (expectedSize > 0) {
+            const pct = Math.min(100, Math.round((received / expectedSize) * 100));
+            setDownloadStatus(
+              `Downloading… ${pct}% (${formatBytes(received)} / ${formatBytes(expectedSize)})`,
+            );
+          } else {
+            setDownloadStatus(`Downloading… ${formatBytes(received)}`);
+          }
+        }
+      };
+
+      ws.onerror = () => {
+        if (!done) {
+          setDownloadError("Download WebSocket error");
+          setDownloadStatus(null);
+        }
+      };
+
+      ws.onclose = () => {
+        if (downloadWsRef.current === ws) downloadWsRef.current = null;
+        if (!done) {
+          setDownloadError((prev) => prev ?? "Download connection closed unexpectedly");
+          setDownloadStatus(null);
+        }
+        setDownloadBusy(false);
+      };
+    } catch (err) {
+      setDownloadBusy(false);
+      setDownloadStatus(null);
+      setDownloadError(err instanceof Error ? err.message : "download failed");
+    }
+  }
+
   if (error && !node) {
     return (
       <div>
         <h1>Node</h1>
-        <div className="form-error" role="alert">{error}</div>
+        <div className="form-error" role="alert">
+          {error}
+        </div>
       </div>
     );
   }
   if (!node) return <div className="loading">Loading…</div>;
 
+  // 角色判定（best-effort：/api/clusters 尚未就绪或失败时默认保守展示）
+  const clusterRole = clusters?.find((c) => c.name === node.cluster)?.role;
+  const isOwner = clusterRole === "owner";
+  const isViewer = clusterRole === "viewer";
+  const canOperate = !isViewer;
+  const shellOptions = shellOptionsForPlatform(node.platform);
+  const pathPlaceholder =
+    node.platform === "linux" ? "/tmp/example.txt" : "C:\\Temp\\example.txt";
+
   const rows: Array<[string, ReactNode]> = [
     ["Name", node.name],
     ["Cluster", node.cluster],
+    ...(clusterRole ? [["Your role", <span key="r" className="role-chip">{clusterRole}</span>] as [string, ReactNode]] : []),
     ["Status", <StatusBadge key="s" status={node.status} />],
     ["Hostname", node.hostname],
     ["Platform", node.platform === "linux" ? "Linux" : "Windows"],
@@ -83,29 +519,79 @@ export default function NodeDetail() {
   ];
 
   return (
-    <div>
+    <div className="page-stack">
       <h1>{node.name}</h1>
-      <div className="btn-row">
-        <Link className="btn" to={`/terminal/${node.id}`}>Terminal</Link>
+
+      <div className="btn-row" style={{ marginBottom: 0 }}>
+        {canOperate ? (
+          <Link className="btn" to={`/terminal/${node.id}`}>
+            Terminal
+          </Link>
+        ) : (
+          <button
+            type="button"
+            disabled
+            title="Viewer role cannot open interactive sessions (operator role required)"
+          >
+            Terminal
+          </button>
+        )}
+
         {node.platform !== "linux" && (
           <>
-            <Link className="btn" to={`/desktop/${node.id}`}>Live Desktop</Link>
-            <button type="button" onClick={() => setShowRdp((v) => !v)}>
+            {canOperate ? (
+              <Link className="btn" to={`/desktop/${node.id}`}>
+                Live Desktop
+              </Link>
+            ) : (
+              <button
+                type="button"
+                disabled
+                title="Viewer role cannot open desktop sessions (operator role required)"
+              >
+                Live Desktop
+              </button>
+            )}
+            <button type="button" className="secondary" onClick={() => setShowRdp((v) => !v)}>
               {showRdp ? "Hide Windows RDP" : "Windows RDP"}
             </button>
           </>
         )}
-        {node.status !== "disabled" ? (
-          <button type="button" className="danger" disabled={busy} onClick={() => toggleDisabled(false)}>
-            Disable
-          </button>
-        ) : (
-          <button type="button" disabled={busy} onClick={() => toggleDisabled(true)}>
-            Enable
-          </button>
+
+        {isOwner &&
+          (node.status !== "disabled" ? (
+            <button
+              type="button"
+              className="danger"
+              disabled={busy}
+              onClick={() => void toggleDisabled(false)}
+            >
+              Disable
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void toggleDisabled(true)}
+            >
+              Enable
+            </button>
+          ))}
+
+        {actionError && (
+          <span className="form-error" role="alert">
+            {actionError}
+          </span>
         )}
-        {actionError && <span className="form-error" role="alert">{actionError}</span>}
       </div>
+
+      {isViewer && (
+        <div className="rbac-hint" role="note">
+          Read-only access (<strong>viewer</strong> role in {node.cluster}) — operator role or
+          higher is required to use Terminal, Live Desktop, Quick Exec, or File Transfer.
+        </div>
+      )}
+
       {showRdp && (
         <div className="rdp-hint">
           <div className="dim">
@@ -117,6 +603,7 @@ export default function NodeDetail() {
           <code className="cmd">xnc rdp {node.name}</code>
         </div>
       )}
+
       <div className="card">
         <dl className="detail-grid">
           {rows.map(([label, value]) => (
@@ -127,6 +614,189 @@ export default function NodeDetail() {
           ))}
         </dl>
       </div>
+
+      {/* Quick Exec 工作台卡片 */}
+      <section className="card">
+        <div className="download-card-head" style={{ marginBottom: 10 }}>
+          <h2>Quick Exec</h2>
+          {execResult && (
+            <span className="row-actions">
+              <span
+                className={`badge ${
+                  execResult.exitCode === 0 && !execResult.timedOut && !execResult.code
+                    ? "badge-online"
+                    : "badge-disabled"
+                }`}
+              >
+                {execResult.timedOut
+                  ? "timed out"
+                  : execResult.code
+                    ? execResult.code
+                    : execResult.exitCode !== null
+                      ? `exit ${execResult.exitCode}`
+                      : "terminated"}
+              </span>
+              {typeof execResult.durationMs === "number" && (
+                <span className="mono dim">{execResult.durationMs}ms</span>
+              )}
+              {execResult.truncated && <span className="tag">truncated</span>}
+            </span>
+          )}
+        </div>
+        <form className="form-inline" onSubmit={(e) => void onRunExec(e)}>
+          <label style={{ flex: "0 0 130px", minWidth: 120 }}>
+            Shell
+            <select
+              value={execShell}
+              disabled={isViewer || execRunning}
+              onChange={(e) => setExecShell(e.target.value)}
+            >
+              {shellOptions.map((s) => (
+                <option key={s} value={s}>
+                  {s}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label style={{ flex: "1 1 280px" }}>
+            Command
+            <input
+              type="text"
+              className="mono"
+              value={execCommand}
+              disabled={isViewer || execRunning}
+              onChange={(e) => setExecCommand(e.target.value)}
+              placeholder={
+                node.platform === "linux"
+                  ? "e.g. uname -a && df -h"
+                  : "e.g. hostname; Get-Date"
+              }
+              autoComplete="off"
+            />
+          </label>
+          {execRunning ? (
+            <button type="button" className="danger" onClick={stopExec}>
+              Stop
+            </button>
+          ) : (
+            <button
+              type="submit"
+              disabled={isViewer || !execCommand.trim()}
+              title={isViewer ? "Operator role required" : undefined}
+            >
+              Run
+            </button>
+          )}
+        </form>
+        {execError && (
+          <div className="form-error" role="alert" style={{ marginTop: 10 }}>
+            {execError}
+          </div>
+        )}
+        {(execChunks.length > 0 || execRunning) && (
+          <pre className="exec-output" aria-live="polite">
+            {execChunks.map((c, idx) => (
+              <span key={idx} className={c.stream === "stderr" ? "exec-stderr" : undefined}>
+                {c.text}
+              </span>
+            ))}
+            {execRunning && execChunks.length === 0 && (
+              <span className="dim">Running…</span>
+            )}
+          </pre>
+        )}
+      </section>
+
+      {/* Quick File Transfer 工作台卡片 */}
+      <section className="card">
+        <h2>Quick File Transfer</h2>
+        <div className="file-transfer-grid">
+          <form className="file-transfer-pane" onSubmit={(e) => void onUpload(e)}>
+            <div className="pane-title">Upload to node</div>
+            <label>
+              Local file
+              <input
+                type="file"
+                disabled={isViewer || uploadBusy}
+                onChange={(e) => {
+                  setUploadFile(e.target.files?.[0] ?? null);
+                  setUploadError(null);
+                  setUploadStatus(null);
+                }}
+              />
+            </label>
+            <label>
+              Remote absolute path
+              <input
+                type="text"
+                className="mono"
+                value={uploadPath}
+                disabled={isViewer || uploadBusy}
+                onChange={(e) => setUploadPath(e.target.value)}
+                placeholder={pathPlaceholder}
+                autoComplete="off"
+              />
+            </label>
+            <div className="row-actions">
+              <button
+                type="submit"
+                disabled={isViewer || uploadBusy || !uploadFile || !uploadPath.trim()}
+                title={isViewer ? "Operator role required" : undefined}
+              >
+                {uploadBusy ? "Uploading…" : "Upload"}
+              </button>
+              {uploadFile && (
+                <span className="dim mono">{formatBytes(uploadFile.size)}</span>
+              )}
+            </div>
+            {uploadStatus && (
+              <div className="notice" role="status">
+                {uploadStatus}
+              </div>
+            )}
+            {uploadError && (
+              <div className="form-error" role="alert">
+                {uploadError}
+              </div>
+            )}
+          </form>
+
+          <form className="file-transfer-pane" onSubmit={(e) => void onDownload(e)}>
+            <div className="pane-title">Download from node</div>
+            <label>
+              Remote absolute path
+              <input
+                type="text"
+                className="mono"
+                value={downloadPath}
+                disabled={isViewer || downloadBusy}
+                onChange={(e) => setDownloadPath(e.target.value)}
+                placeholder={pathPlaceholder}
+                autoComplete="off"
+              />
+            </label>
+            <div className="row-actions">
+              <button
+                type="submit"
+                disabled={isViewer || downloadBusy || !downloadPath.trim()}
+                title={isViewer ? "Operator role required" : undefined}
+              >
+                {downloadBusy ? "Downloading…" : "Download"}
+              </button>
+            </div>
+            {downloadStatus && (
+              <div className="notice" role="status">
+                {downloadStatus}
+              </div>
+            )}
+            {downloadError && (
+              <div className="form-error" role="alert">
+                {downloadError}
+              </div>
+            )}
+          </form>
+        </div>
+      </section>
     </div>
   );
 }

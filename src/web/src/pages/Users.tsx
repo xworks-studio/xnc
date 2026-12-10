@@ -121,6 +121,21 @@ export default function Users() {
     }
   }
 
+  async function onRevokeSessions() {
+    if (!target) return;
+    setDialogBusy(true);
+    setDialogError(null);
+    setDialogNotice(null);
+    try {
+      await api<void>(`/api/users/${target.id}/revoke-sessions`, { method: "POST" });
+      setDialogNotice("All active sessions revoked");
+    } catch (err) {
+      setDialogError(err instanceof Error ? err.message : "failed to revoke sessions");
+    } finally {
+      setDialogBusy(false);
+    }
+  }
+
   async function onDeleteUser() {
     if (!target) return;
     setDialogBusy(true);
@@ -340,6 +355,25 @@ export default function Users() {
               Reset
             </button>
           </form>
+
+          <div className="manage-section">
+            <div className="manage-line">
+              <span>
+                Active sessions
+                <span className="dim" style={{ marginLeft: 8 }}>
+                  invalidate all web &amp; CLI tokens
+                </span>
+              </span>
+              <button
+                type="button"
+                className="secondary small"
+                disabled={dialogBusy}
+                onClick={() => void onRevokeSessions()}
+              >
+                Revoke sessions
+              </button>
+            </div>
+          </div>
 
           <div className="manage-section manage-danger">
             <div className="manage-line">
