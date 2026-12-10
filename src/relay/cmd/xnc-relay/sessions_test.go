@@ -244,7 +244,7 @@ func TestSessionRouterClosedReport(t *testing.T) {
 	ctok, _ := sign.SessionDataTicket(sid, "node-1", "rl-test", "client", time.Hour)
 
 	closedCh := make(chan proto.RelaySessionClosed, 1)
-	sr.closed = func(cl proto.RelaySessionClosed) { closedCh <- cl }
+	sr.SetClosed(func(cl proto.RelaySessionClosed) { closedCh <- cl })
 
 	agent := dialLeg(t, srv.URL+"/api/agent/session?token="+atok)
 	clnt := dialLeg(t, srv.URL+"/api/session/"+sid+"?token="+ctok)
@@ -264,4 +264,25 @@ func TestSessionRouterClosedReport(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("no closed report")
 	}
+}
+
+// TestSessionRouterConcurrentSetClosed：回归控制连接重连期间 SetClosed 与
+// 并发 reportClosed 之间的竞态防护（-race 下不得报错）。
+func TestSessionRouterConcurrentSetClosed(t *testing.T) {
+	sr, _, _ := newTestRouter(t)
+	done := make(chan struct{})
+	go func() {
+		for i := 0; i < 300; i++ {
+			if i%2 == 0 {
+				sr.SetClosed(func(proto.RelaySessionClosed) {})
+			} else {
+				sr.SetClosed(nil)
+			}
+		}
+		close(done)
+	}()
+	for i := 0; i < 300; i++ {
+		sr.reportClosed("sid-race", "node-1", "peer-disconnect")
+	}
+	<-done
 }

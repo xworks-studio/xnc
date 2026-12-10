@@ -270,10 +270,21 @@ func (sr *sessionRouter) ActiveSids() []string {
 	return out
 }
 
+// SetClosed 并发安全地注册/摘除会话终局上报回调（控制连接建连/断连协程
+// 与并发 pump/expireUnjoined 协程共用，必须持 sr.mu 同步）。
+func (sr *sessionRouter) SetClosed(fn func(proto.RelaySessionClosed)) {
+	sr.mu.Lock()
+	sr.closed = fn
+	sr.mu.Unlock()
+}
+
 // reportClosed 终局上报（回调未注入/控制连接断开 = 丢弃，server 侧
-// Opening/idle 兜底收）。
+// Opening/idle/relay-orphan 兜底收）。锁外调用回调避免持锁阻塞 I/O。
 func (sr *sessionRouter) reportClosed(sid, nodeID, reason string) {
-	if sr.closed != nil {
-		sr.closed(proto.RelaySessionClosed{SessionID: sid, NodeID: nodeID, Reason: reason})
+	sr.mu.Lock()
+	fn := sr.closed
+	sr.mu.Unlock()
+	if fn != nil {
+		fn(proto.RelaySessionClosed{SessionID: sid, NodeID: nodeID, Reason: reason})
 	}
 }

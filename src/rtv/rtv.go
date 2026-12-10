@@ -8,6 +8,7 @@ package rtv
 import (
 	"crypto/tls"
 	"sync"
+	"sync/atomic"
 )
 
 // EmbeddedRelayID 内嵌中继（relay-0）的 rid：server 进程内装配时票据
@@ -56,9 +57,10 @@ type Server struct {
 	// 生产域名经 caddy 同源反代时即正确语义）。
 	WSOrigins []string
 
-	// RelayID 本中继的 rid：票据 rid claim 必须匹配（跨 relay 连接被
-	// 拒绝/触发 redirect 的判据）。
-	RelayID string
+	// relayID 本中继的 rid：票据 rid claim 必须匹配（跨 relay 连接被
+	// 拒绝/触发 redirect 的判据）。以 atomic.Pointer 承载，支持外部 relay
+	// 首注册后在控制连接协程内安全回填，避免与 host/viewer 鉴权协程竞态。
+	relayID atomic.Pointer[string]
 
 	wtAddr   string // UDP（如 ":443"）
 	hostAddr string // host 腿 QUIC（如 ":4433"）
@@ -105,7 +107,8 @@ func New(opts Options, tlsCfg func(alpn []string) *tls.Config,
 		}
 	}
 	s := &Server{Hub: NewHub(), Host: host, TLSConfig: tlsCfg,
-		WSOrigins: wsOrigins, RelayID: opts.RelayID, wtAllowOrigins: origins}
+		WSOrigins: wsOrigins, wtAllowOrigins: origins}
+	s.SetRelayID(opts.RelayID)
 	s.Hub.events = host.SessionEvent
 	s.wtAddr = opts.WTAddr
 	s.hostAddr = opts.HostAddr
@@ -127,6 +130,20 @@ func (s *Server) Start() error {
 	return nil
 }
 
+// RelayID 返回当前生效的本中继 rid（并发安全）。
+func (s *Server) RelayID() string {
+	if p := s.relayID.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+// SetRelayID 原子更新本中继 rid（供外部 relay 首注册拿到 server 分配 id 后回填）。
+func (s *Server) SetRelayID(id string) {
+	v := id
+	s.relayID.Store(&v)
+}
+
 // validateHostHello host 腿注册校验（hello{nodeId, token}）：票据必须是
 // host 张、绑定该节点且 rid 匹配本机。取代原 Hub 内存 minted 表 +
 // 活跃会话回查（无状态验签，server 重启不再需要恢复路径）。
@@ -136,13 +153,13 @@ func (s *Server) validateHostHello(nodeID, token string) bool {
 	}
 	tk, err := s.Host.VerifyToken(token)
 	return err == nil && tk.Typ == TicketHost &&
-		tk.NodeID == nodeID && tk.RelayID == s.RelayID
+		tk.NodeID == nodeID && tk.RelayID == s.RelayID()
 }
 
 // authViewer viewer 腿连接期鉴权（?token=）：viewer 张 + rid 匹配 → 绑定。
 func (s *Server) authViewer(token string) (ViewerBinding, *AuthError) {
 	tk, err := s.Host.VerifyToken(token)
-	if err != nil || tk.Typ != TicketViewer || tk.RelayID != s.RelayID {
+	if err != nil || tk.Typ != TicketViewer || tk.RelayID != s.RelayID() {
 		return ViewerBinding{}, &AuthError{Status: 401, Message: "invalid viewer ticket"}
 	}
 	return ViewerBinding{

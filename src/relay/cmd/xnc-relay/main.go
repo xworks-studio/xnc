@@ -138,7 +138,7 @@ func main() {
 	// 会话数据路由器（Stage B）：sdata 票据验签 + 双腿粘合泵。rid 经
 	// 闭包取（控制连接回填后才可用；空 = 拒绝接入）。Origin 白名单同
 	// WT/WS 腿（2026-09-14 修复：此前漏传，浏览器跨 host 腿恒 403）。
-	sessRouter := newSessionRouter(verifier, func() string { return srv.RelayID }, allowOrigins)
+	sessRouter := newSessionRouter(verifier, srv.RelayID, allowOrigins)
 
 	// 注册端点动态构建(2026-09-16):证书指纹经闭包实时取——轮转后控制
 	// 重连即向 server 重注册新指纹。--session-host 给出对外域名时,ws
@@ -279,7 +279,7 @@ func controlSession(ctx context.Context, serverURL, relayID, pubHex string, priv
 		}
 		relayID = ch.RelayID // 首注册：持久化分配身份
 		saveRelayID(dataDir, relayID)
-		srv.RelayID = relayID
+		srv.SetRelayID(relayID)
 		log.Info("relay id assigned", "relayId", relayID)
 	}
 	sig := ed25519.Sign(priv, []byte(ch.Nonce))
@@ -305,10 +305,10 @@ func controlSession(ctx context.Context, serverURL, relayID, pubHex string, priv
 	// ③ 服务循环 + 心跳/统计上报。会话数据腿的终局上报（Stage B）与
 	// 活跃 sid 集均经本连接；断线即摘回调（控制连接是终局上报的唯一
 	// 通道，断线期终局丢弃——server 的 Opening/idle 兜底收）。
-	sessRouter.closed = func(cl proto.RelaySessionClosed) {
+	sessRouter.SetClosed(func(cl proto.RelaySessionClosed) {
 		_ = send(proto.Message{Type: proto.TypeRelaySessionClosed, Payload: mustJSON(cl)})
-	}
-	defer func() { sessRouter.closed = nil }()
+	})
+	defer sessRouter.SetClosed(nil)
 	stats := newStatsReporter(srv, sessRouter, func(st proto.RelayStats) {
 		_ = send(proto.Message{Type: proto.TypeRelayStats, Payload: mustJSON(st)})
 	})
