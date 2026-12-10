@@ -77,6 +77,10 @@ type Config struct {
 	InstallerSyncRepo     string        // XNC_INSTALLER_SYNC_REPO，默认 xworks-studio/xnc；空 = 关闭同步
 	InstallerSyncInterval time.Duration // XNC_INSTALLER_SYNC_INTERVAL，默认 5m，下限 1m（保护 API 配额）
 	GitHubToken           string        // XNC_GITHUB_TOKEN，可选：匿名 60 req/h 已足够，防限额/私有库时配置
+
+	// RateLimitEnabled（XNC_RATE_LIMIT，生产 Load() 默认 true；零值 Config{}
+	// 测试默认 false，免高频单测误触）：保护 /api/auth/login 与 /api/agent/enroll。
+	RateLimitEnabled bool
 }
 
 func Load() (Config, error) {
@@ -109,6 +113,7 @@ func Load() (Config, error) {
 		InstallerSyncRepo:     env("XNC_INSTALLER_SYNC_REPO", "xworks-studio/xnc"),
 		InstallerSyncInterval: envDur("XNC_INSTALLER_SYNC_INTERVAL", 5*time.Minute),
 		GitHubToken:           os.Getenv("XNC_GITHUB_TOKEN"),
+		RateLimitEnabled:      envBool("XNC_RATE_LIMIT", true),
 	}
 	if c.DatabaseURL == "" {
 		return c, fmt.Errorf("XNC_DATABASE_URL is required")

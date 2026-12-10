@@ -171,11 +171,23 @@ func (h *handlers) agentConnect(w http.ResponseWriter, r *http.Request) {
 			_ = sendControl(ack)
 		case proto.TypeUpdateAudit:
 			// agent 更新结果审计（spec §9.4：update_ok / update_rollback）。
-			// 最小接受：记审计日志（DB 化留给后续任务，spec §9 未定义表）。
+			// 同时落结构化日志与 audit_logs 表，支撑 Web 审计页回溯全网升级健康度。
 			var ua proto.UpdateAudit
 			if m.Decode(&ua) == nil {
 				slog.Info("agent update audit", "node", node.ID, "event", ua.Event,
 					"from", ua.From, "to", ua.To, "reason", ua.Reason)
+				if h.st != nil && ua.Event != "" {
+					actx, acancel := context.WithTimeout(context.Background(), auditInsertTimeout)
+					_ = h.st.Q().InsertAuditLog(actx, sqlc.InsertAuditLogParams{
+						ClusterID: pgUUID(node.ClusterID),
+						NodeID:    pgUUID(node.ID),
+						Action:    "agent." + ua.Event,
+						Metadata: mustJSON(map[string]string{
+							"from": ua.From, "to": ua.To, "reason": ua.Reason,
+						}),
+					})
+					acancel()
+				}
 			}
 		case proto.TypeUpdateStatus:
 			// 更新阶段上报（历史消息类型，容忍接收仅记日志；最终确认 =

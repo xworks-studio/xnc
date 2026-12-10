@@ -152,7 +152,7 @@ func main() {
 	}
 	endpointsFn := func() []proto.EndpointDesc { return epCfg.build() }
 	if *httpAddr != "" {
-		startHTTPLeg(*httpAddr, *httpCert, *httpKey, srv, sessRouter)
+		startHTTPLeg(*httpAddr, *httpCert, *httpKey, srv, sessRouter, certs)
 	}
 
 	go controlLoop(ctx, *serverURL, relayID, pubHex, priv, endpointsFn,
@@ -166,7 +166,7 @@ func main() {
 // 本地口（生产由 caddy 前置终结 TLS）；--http-cert/--http-key 给出则直启
 // TLS。会话数据腿挂 /api/agent/session 与 /api/session/{sid}（sdata 票据
 // 即凭证，路径与主站同形——agent/CLI 对 URL 形态无假设）。
-func startHTTPLeg(addr, certFile, keyFile string, srv *rtv.Server, sessRouter *sessionRouter) {
+func startHTTPLeg(addr, certFile, keyFile string, srv *rtv.Server, sessRouter *sessionRouter, certs *certManager) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", srv.WSHandler())
 	mux.HandleFunc("/api/agent/session", sessRouter.AgentLegHandler())
@@ -174,6 +174,36 @@ func startHTTPLeg(addr, certFile, keyFile string, srv *rtv.Server, sessRouter *s
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
+	})
+	mux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
+		snap := srv.Hub.Snapshot()
+		hostCount, viewerCount := 0, 0
+		if hosts, ok := snap["hosts"].([]map[string]any); ok {
+			hostCount = len(hosts)
+			for _, h := range hosts {
+				if v, ok := h["viewers"].(int); ok {
+					viewerCount += v
+				}
+			}
+		}
+		dataSess := 0
+		if sessRouter != nil {
+			dataSess = len(sessRouter.ActiveSids())
+		}
+		certLeftSec := 0.0
+		if certs != nil {
+			certLeftSec = certs.expiresIn().Seconds()
+		}
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		fmt.Fprintf(w, "# HELP xnc_relay_hosts_connected Active desktop host QUIC connections.\n"+
+			"# TYPE xnc_relay_hosts_connected gauge\nxnc_relay_hosts_connected %d\n"+
+			"# HELP xnc_relay_viewers_connected Active desktop viewers.\n"+
+			"# TYPE xnc_relay_viewers_connected gauge\nxnc_relay_viewers_connected %d\n"+
+			"# HELP xnc_relay_data_sessions_active Active session-data WS sessions.\n"+
+			"# TYPE xnc_relay_data_sessions_active gauge\nxnc_relay_data_sessions_active %d\n"+
+			"# HELP xnc_relay_cert_expiry_seconds Seconds remaining before WT self-signed cert expires.\n"+
+			"# TYPE xnc_relay_cert_expiry_seconds gauge\nxnc_relay_cert_expiry_seconds %.0f\n",
+			hostCount, viewerCount, dataSess, certLeftSec)
 	})
 	srvHTTP := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() {

@@ -106,4 +106,5 @@ type User struct {
 	CreatedAt    time.Time          `json:"created_at"`
 	IsAdmin      bool               `json:"is_admin"`
 	LastLoginAt  pgtype.Timestamptz `json:"last_login_at"`
+	TokenVersion int64              `json:"token_version"`
 }

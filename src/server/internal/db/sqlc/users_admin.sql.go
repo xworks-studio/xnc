@@ -39,7 +39,7 @@ func (q *Queries) CountUsersByEmail(ctx context.Context, email string) (int64, e
 const createUserByEmail = `-- name: CreateUserByEmail :one
 
 INSERT INTO users (email, display_name, password_hash)
-VALUES ($1, $2, $3) RETURNING id, email, display_name, password_hash, created_at, is_admin, last_login_at
+VALUES ($1, $2, $3) RETURNING id, email, display_name, password_hash, created_at, is_admin, last_login_at, token_version
 `
 
 type CreateUserByEmailParams struct {
@@ -61,6 +61,7 @@ func (q *Queries) CreateUserByEmail(ctx context.Context, arg CreateUserByEmailPa
 		&i.CreatedAt,
 		&i.IsAdmin,
 		&i.LastLoginAt,
+		&i.TokenVersion,
 	)
 	return i, err
 }
@@ -94,7 +95,7 @@ func (q *Queries) DeleteUser(ctx context.Context, id uuid.UUID) (int64, error) {
 }
 
 const listUsers = `-- name: ListUsers :many
-SELECT id, email, display_name, password_hash, created_at, is_admin, last_login_at FROM users ORDER BY email
+SELECT id, email, display_name, password_hash, created_at, is_admin, last_login_at, token_version FROM users ORDER BY email
 `
 
 func (q *Queries) ListUsers(ctx context.Context) ([]User, error) {
@@ -114,6 +115,7 @@ func (q *Queries) ListUsers(ctx context.Context) ([]User, error) {
 			&i.CreatedAt,
 			&i.IsAdmin,
 			&i.LastLoginAt,
+			&i.TokenVersion,
 		); err != nil {
 			return nil, err
 		}

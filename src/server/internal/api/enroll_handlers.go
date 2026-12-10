@@ -245,6 +245,10 @@ func respondEnrolled(w http.ResponseWriter, node sqlc.Node) {
 // 节点注册——token 查验/过期判定后走共用落库事务 enrollNode（token 在事务内
 // 幂等检查之后消费，幂等复用不烧 token）。
 func (h *handlers) agentEnroll(w http.ResponseWriter, r *http.Request) {
+	if !h.enrollIPLimit.Allow(clientIP(r)) {
+		respondError(w, proto.Err(429, "RATE_LIMITED", "too many enrollment attempts"))
+		return
+	}
 	var req enrollReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		respondError(w, proto.Err(400, proto.CodeInternal, "bad request"))

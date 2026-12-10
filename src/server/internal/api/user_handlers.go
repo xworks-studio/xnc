@@ -315,6 +315,32 @@ type userOwnsNodesErr struct{}
 
 func (*userOwnsNodesErr) Error() string { return "user owns nodes" }
 
+// adminRevokeUserSessions 处理 POST /api/users/{id}/revoke-sessions：admin-only，
+// 递增目标用户 token_version，强制吊销该用户所有存量 JWT，并记审计。
+func (h *handlers) adminRevokeUserSessions(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFrom(r.Context())
+	if !u.IsAdmin {
+		respondError(w, proto.Err(403, proto.CodeForbidden, "admin required"))
+		return
+	}
+	uid, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		respondError(w, proto.Err(404, proto.CodeUserNotFound, "user not found"))
+		return
+	}
+	n, err := h.st.Q().BumpUserTokenVersion(r.Context(), uid)
+	if err != nil {
+		respondError(w, proto.Err(500, proto.CodeInternal, "revoke sessions"))
+		return
+	}
+	if n == 0 {
+		respondError(w, proto.Err(404, proto.CodeUserNotFound, "user not found"))
+		return
+	}
+	h.auditUser(u.ID, "user.sessions.revoke", map[string]string{"user_id": uid.String()})
+	w.WriteHeader(http.StatusNoContent)
+}
+
 // auditUser 用户维度审计（无 cluster 关联），沿用独立 background ctx 模式。
 func (h *handlers) auditUser(actor uuid.UUID, action string, meta map[string]string) {
 	actx, acancel := context.WithTimeout(context.Background(), auditInsertTimeout)

@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -14,6 +15,7 @@ import (
 	"xnc/server/internal/auth"
 	"xnc/server/internal/config"
 	"xnc/server/internal/db"
+	"xnc/server/internal/ratelimit"
 	"xnc/server/internal/registry"
 	"xnc/server/internal/rtvpool"
 	"xnc/server/internal/session"
@@ -36,6 +38,11 @@ type handlers struct {
 	// 等待方自清（sasAckTimeout），迟到的回执静默落空。
 	sasMu      sync.Mutex
 	sasWaiters map[string]chan proto.SasResult
+
+	// 入口防爆破限流器（仅 cfg.RateLimitEnabled=true 时非 nil；nil 恒放行）。
+	loginIPLimit    *ratelimit.Limiter
+	loginEmailLimit *ratelimit.Limiter
+	enrollIPLimit   *ratelimit.Limiter
 }
 
 // Close 停止 handler 的后台 worker（RTV 中继随进程生命周期，无独立停止面）。
@@ -93,6 +100,11 @@ func newRouterWithSession(st *db.Store, cfg config.Config, reg *registry.Registr
 		sess.DesktopIdleTimeout = cfg.DesktopIdleTimeout
 	}
 	h := &handlers{st: st, cfg: cfg, reg: reg, sess: sess}
+	if cfg.RateLimitEnabled {
+		h.loginIPLimit = ratelimit.New(20, time.Minute)
+		h.loginEmailLimit = ratelimit.New(10, time.Minute)
+		h.enrollIPLimit = ratelimit.New(30, time.Minute)
+	}
 	// RTV 票据签发/验签（relay-plane spec §3.1/§3.4）：签名密钥 env 注入
 	// （部署持久）；缺省进程内生成并告警（重启作废——relay-0 会话本就随进程
 	// 消亡，可接受；部署外部 relay 前必须配置 XNC_RTV_SIGNING_KEY）。
@@ -170,6 +182,8 @@ func newRouterWithSession(st *db.Store, cfg config.Config, reg *registry.Registr
 	r.Get("/api/health", func(w http.ResponseWriter, _ *http.Request) {
 		respondJSON(w, http.StatusOK, map[string]string{"status": "ok", "version": version.Version})
 	})
+	// Prometheus 指标面（文本 0.0.4；无外部依赖）。
+	r.Get("/metrics", h.prometheusMetrics)
 
 	r.Route("/api/auth", func(ar chi.Router) {
 		ar.Post("/login", h.login)
@@ -178,6 +192,7 @@ func newRouterWithSession(st *db.Store, cfg config.Config, reg *registry.Registr
 			g.Get("/me", h.me)
 			g.Patch("/me", h.updateMe)
 			g.Post("/password", h.changePassword)
+			g.Post("/revoke-sessions", h.revokeOwnSessions)
 		})
 	})
 
@@ -203,6 +218,7 @@ func newRouterWithSession(st *db.Store, cfg config.Config, reg *registry.Registr
 		ur.Get("/", h.listUsers)
 		ur.Patch("/{id}", h.updateUser)
 		ur.Delete("/{id}", h.deleteUser)
+		ur.Post("/{id}/revoke-sessions", h.adminRevokeUserSessions)
 	})
 
 	// RTV 中继观测面（管理端；原 MVP /statsz 的收权版本）。
@@ -253,6 +269,9 @@ func newRouterWithSession(st *db.Store, cfg config.Config, reg *registry.Registr
 		// 等；admin = users.is_admin，与 releases 同判定）。
 		ar.Get("/relays", h.adminListRelays)
 		ar.Patch("/relays/{id}", h.adminSetRelayStatus)
+		// 活跃会话观测与一键强杀（admin-only）。
+		ar.Get("/sessions", h.adminListSessions)
+		ar.Delete("/sessions/{id}", h.adminKillSession)
 	})
 	// CLI 自更新（用户 JWT）：元信息 + 二进制
 	r.Route("/api/cli", func(cr chi.Router) {

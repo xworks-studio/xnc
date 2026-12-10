@@ -496,3 +496,29 @@ func TestRelayRoutedOrphanSwept(t *testing.T) {
 	}
 	assert.Equal(t, 0, m.CountActive(proto.KindExec))
 }
+
+func TestListActiveAndHas(t *testing.T) {
+	id, m := onlineMgr(t)
+	defer m.Close()
+	u := uuid.New()
+	r1, apiErr := m.Create(id, u, proto.KindShell, []byte(`{}`))
+	require.Nil(t, apiErr)
+	r2, apiErr := m.Create(id, u, proto.KindComputerUse, []byte(`{}`))
+	require.Nil(t, apiErr)
+	m.MarkRelayRouted(r2.Session.ID)
+
+	assert.True(t, m.Has(r1.Session.ID))
+	assert.True(t, m.Has(r2.Session.ID))
+	assert.False(t, m.Has("no-such-sid"))
+
+	active := m.ListActive()
+	require.Len(t, active, 2)
+	byID := map[string]ActiveSessionInfo{}
+	for _, a := range active {
+		byID[a.ID] = a
+	}
+	assert.Equal(t, proto.KindShell, byID[r1.Session.ID].Kind)
+	assert.False(t, byID[r1.Session.ID].RelayRouted)
+	assert.Equal(t, proto.KindComputerUse, byID[r2.Session.ID].Kind)
+	assert.True(t, byID[r2.Session.ID].RelayRouted)
+}

@@ -723,6 +723,49 @@ func (m *Manager) SessionsOf(nodeID uuid.UUID, kind string) []*Session {
 	return out
 }
 
+// ActiveSessionInfo 活跃会话快照条目（管理端 /api/admin/sessions 观测与强杀用）。
+type ActiveSessionInfo struct {
+	ID           string
+	Kind         string
+	NodeID       uuid.UUID
+	UserID       uuid.UUID
+	StartedAt    time.Time
+	LastActivity time.Time
+	RelayRouted  bool
+}
+
+// ListActive 返回当前所有在服会话快照（锁内拷贝，外部只读）。
+func (m *Manager) ListActive() []ActiveSessionInfo {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]ActiveSessionInfo, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		lastNs := s.lastActivity.Load()
+		var lastAt time.Time
+		if lastNs > 0 {
+			lastAt = time.Unix(0, lastNs).UTC()
+		}
+		out = append(out, ActiveSessionInfo{
+			ID:           s.ID,
+			Kind:         s.Kind,
+			NodeID:       s.NodeID,
+			UserID:       s.UserID,
+			StartedAt:    s.startedAt.UTC(),
+			LastActivity: lastAt,
+			RelayRouted:  s.relayRouted,
+		})
+	}
+	return out
+}
+
+// Has 判断指定会话 ID 当前是否仍在会话表中。
+func (m *Manager) Has(sessionID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.sessions[sessionID]
+	return ok
+}
+
 // touch 更新会话活跃时间（测试/内部助手；pump 的每帧更新走同一 atomic 字段）。
 func (m *Manager) touch(s *Session, at time.Time) {
 	(*session)(s).lastActivity.Store(at.UnixNano())
