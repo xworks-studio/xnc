@@ -32,6 +32,15 @@ var roleRank = map[string]int{"viewer": 0, "operator": 1, "owner": 2}
 func (h *handlers) requireMinRole(w http.ResponseWriter, r *http.Request,
 	nodeID uuid.UUID, minRole string,
 ) (*sqlc.Node, bool) {
+	node, _, ok := h.authorizeNodeRole(w, r, nodeID, minRole, false)
+	return node, ok
+}
+
+// requireMinRoleWithRole 与 requireMinRole 等价，但同时返回调用者在节点所属
+// cluster 中的真实角色（如 desktopStart 需区分 viewer 只读观战与 operator+ 控制权）。
+func (h *handlers) requireMinRoleWithRole(w http.ResponseWriter, r *http.Request,
+	nodeID uuid.UUID, minRole string,
+) (*sqlc.Node, string, bool) {
 	return h.authorizeNodeRole(w, r, nodeID, minRole, false)
 }
 
@@ -42,17 +51,18 @@ func (h *handlers) requireMinRole(w http.ResponseWriter, r *http.Request,
 func (h *handlers) requireMinRoleIgnoreDisabled(w http.ResponseWriter, r *http.Request,
 	nodeID uuid.UUID, minRole string,
 ) (*sqlc.Node, bool) {
-	return h.authorizeNodeRole(w, r, nodeID, minRole, true)
+	node, _, ok := h.authorizeNodeRole(w, r, nodeID, minRole, true)
+	return node, ok
 }
 
 func (h *handlers) authorizeNodeRole(w http.ResponseWriter, r *http.Request,
 	nodeID uuid.UUID, minRole string, ignoreDisabled bool,
-) (*sqlc.Node, bool) {
+) (*sqlc.Node, string, bool) {
 	// 任意节点（不限成员可见）：存在性在角色判定前，非成员统一 404。
 	node, err := h.st.Q().GetNodeByID(r.Context(), nodeID)
 	if err != nil {
 		respondError(w, proto.Err(404, proto.CodeNodeNotFound, "node not found"))
-		return nil, false
+		return nil, "", false
 	}
 	u := auth.UserFrom(r.Context())
 	role, err := h.st.Q().GetMemberRole(r.Context(), sqlc.GetMemberRoleParams{
@@ -61,15 +71,37 @@ func (h *handlers) authorizeNodeRole(w http.ResponseWriter, r *http.Request,
 	if err != nil {
 		// 无行（非成员）与其他查询错误同响应，避免成员资格可探测。
 		respondError(w, proto.Err(404, proto.CodeNodeNotFound, "node not found"))
-		return nil, false
+		return nil, "", false
 	}
 	if roleRank[role] < roleRank[minRole] {
 		respondError(w, proto.Err(403, proto.CodeForbidden, "insufficient role"))
-		return nil, false
+		return nil, "", false
 	}
 	if !ignoreDisabled && node.Status == "disabled" {
 		respondError(w, proto.Err(403, proto.CodeNodeDisabled, "node is disabled"))
-		return nil, false
+		return nil, "", false
 	}
-	return &node, true
+	return &node, role, true
+}
+
+// authorizeClusterRole 统一的 cluster 成员与角色门禁：
+//   - cluster 不存在或调用者非成员 → 404 CLUSTER_NOT_FOUND（统一防枚举，不泄漏存在性）
+//   - 成员但 role < minRole → 403 FORBIDDEN
+//   - 通过 → 返回 cluster 行与调用者真实角色
+func (h *handlers) authorizeClusterRole(r *http.Request, idOrName, minRole string) (sqlc.Cluster, string, *proto.APIError) {
+	c, apiErr := h.resolveCluster(r, idOrName)
+	if apiErr != nil {
+		return c, "", apiErr
+	}
+	u := auth.UserFrom(r.Context())
+	role, err := h.st.Q().GetMemberRole(r.Context(), sqlc.GetMemberRoleParams{
+		ClusterID: c.ID, UserID: u.ID,
+	})
+	if err != nil {
+		return c, "", proto.Err(404, proto.CodeClusterNotFound, "cluster not found")
+	}
+	if roleRank[role] < roleRank[minRole] {
+		return c, "", proto.Err(403, proto.CodeForbidden, minRole+" role required")
+	}
+	return c, role, nil
 }

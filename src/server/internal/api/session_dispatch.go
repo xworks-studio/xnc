@@ -123,18 +123,38 @@ func (h *handlers) startSession(w http.ResponseWriter, r *http.Request,
 	extraFn func(res *session.CreateResult) map[string]any,
 	finishExtra func(sessionID, reason string),
 ) (*session.CreateResult, bool) {
+	return h.startSessionWithMinRole(w, r, "operator", kind, params, openAction, closeAction,
+		extra, auditExtra, extraFn, finishExtra)
+}
+
+// startSessionWithMinRole 允许调用方指定最低角色（如 desktopStart 放行 viewer
+// 只读观战，且在 desktop 创建时自动按真实角色跳过 viewer 的输入 lease 授予）。
+func (h *handlers) startSessionWithMinRole(w http.ResponseWriter, r *http.Request,
+	minRole, kind string, params json.RawMessage, openAction, closeAction string,
+	extra map[string]any, auditExtra map[string]string,
+	extraFn func(res *session.CreateResult) map[string]any,
+	finishExtra func(sessionID, reason string),
+) (*session.CreateResult, bool) {
 	u := auth.UserFrom(r.Context())
 	nodeID, err := uuid.Parse(chi.URLParam(r, "id"))
 	if err != nil {
 		respondError(w, proto.Err(404, proto.CodeNodeNotFound, "node not found"))
 		return nil, false
 	}
-	// RBAC：operator 及以上方可开会话；非成员 404、viewer 403 由 requireMinRole 统一写出。
-	if _, ok := h.requireMinRole(w, r, nodeID, "operator"); !ok {
+	// RBAC：按 minRole 判定；非成员 404、角色不足 403 由 requireMinRoleWithRole 统一写出。
+	_, role, ok := h.requireMinRoleWithRole(w, r, nodeID, minRole)
+	if !ok {
 		return nil, false
 	}
 	// Create 内部检查 reg.Online：节点无控制连接 → 409 NODE_OFFLINE。
-	res, apiErr := h.sess.Create(nodeID, u.ID, kind, params)
+	var res *session.CreateResult
+	var apiErr *proto.APIError
+	if kind == proto.KindDesktop {
+		allowLease := roleRank[role] >= roleRank["operator"]
+		res, apiErr = h.sess.CreateDesktop(nodeID, u.ID, params, allowLease)
+	} else {
+		res, apiErr = h.sess.Create(nodeID, u.ID, kind, params)
+	}
 	if apiErr != nil {
 		respondError(w, apiErr)
 		return nil, false

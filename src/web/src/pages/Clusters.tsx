@@ -33,6 +33,7 @@ export default function Clusters() {
   const [renameTarget, setRenameTarget] = useState<ClusterDTO | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<ClusterDTO | null>(null);
+  const [leaveTarget, setLeaveTarget] = useState<ClusterDTO | null>(null);
   const [dialogBusy, setDialogBusy] = useState(false);
   const [dialogError, setDialogError] = useState<string | null>(null);
 
@@ -177,7 +178,30 @@ export default function Clusters() {
     }
   }
 
+  async function onLeaveCluster() {
+    if (!leaveTarget) return;
+    setDialogBusy(true);
+    setDialogError(null);
+    try {
+      await api(`/api/clusters/${leaveTarget.id}/members/me`, { method: "DELETE" });
+      setNotice(`Left cluster ${leaveTarget.name}`);
+      if (selectedId === leaveTarget.id) setSelectedId(null);
+      setLeaveTarget(null);
+      await load();
+    } catch (err) {
+      setDialogError(err instanceof Error ? err.message : "failed to leave cluster");
+    } finally {
+      setDialogBusy(false);
+    }
+  }
+
   const isOwner = selected?.role === "owner";
+  // personal 集群不允许新增外部 owner（防止个人集群归属权被剥夺）。
+  const assignableRoles: MemberDTO["role"][] = selected?.personal
+    ? ["viewer", "operator"]
+    : ROLES;
+  // 非 owner 成员随时可自退；多 owner 团队集群的 owner 也可尝试自退（服务端最后 owner 守卫）。
+  const canLeave = Boolean(selected && (!isOwner || !selected.personal));
 
   return (
     <div>
@@ -242,6 +266,14 @@ export default function Clusters() {
                   <Link className="btn-link" to={`/nodes?cluster=${encodeURIComponent(selected.name)}`}>
                     View nodes →
                   </Link>
+                  {canLeave && (
+                    <button
+                      className="secondary small"
+                      onClick={() => { setLeaveTarget(selected); setDialogError(null); }}
+                    >
+                      Leave
+                    </button>
+                  )}
                   {isOwner && (
                     <>
                       <button
@@ -286,10 +318,10 @@ export default function Clusters() {
                   <label className="role-sel">
                     Role
                     <select
-                      value={memberRole}
+                      value={selected.personal && memberRole === "owner" ? "operator" : memberRole}
                       onChange={(e) => setMemberRole(e.target.value as MemberDTO["role"])}
                     >
-                      {ROLES.map((r) => (
+                      {assignableRoles.map((r) => (
                         <option key={r} value={r}>{r}</option>
                       ))}
                     </select>
@@ -320,7 +352,7 @@ export default function Clusters() {
                         <td>{m.email}</td>
                         <td className="dim">{m.display_name}</td>
                         <td>
-                          {isOwner ? (
+                          {isOwner && !(selected.personal && m.role === "owner") ? (
                             <select
                               value={m.role}
                               aria-label={`Role of ${m.email}`}
@@ -328,7 +360,7 @@ export default function Clusters() {
                                 void onRoleChange(m, e.target.value as MemberDTO["role"])
                               }
                             >
-                              {ROLES.map((r) => (
+                              {assignableRoles.map((r) => (
                                 <option key={r} value={r}>{r}</option>
                               ))}
                             </select>
@@ -336,7 +368,15 @@ export default function Clusters() {
                             <span className="role-chip">{m.role}</span>
                           )}
                         </td>
-                        {isOwner && (
+                        {canLeave && (
+                    <button
+                      className="secondary small"
+                      onClick={() => { setLeaveTarget(selected); setDialogError(null); }}
+                    >
+                      Leave
+                    </button>
+                  )}
+                  {isOwner && (
                           <td>
                             <button className="secondary small" onClick={() => void onRemoveMember(m)}>
                               Remove
@@ -426,6 +466,23 @@ export default function Clusters() {
             </button>
             <button className="danger" disabled={dialogBusy} onClick={() => void onDelete()}>
               {dialogBusy ? "Deleting…" : "Delete cluster"}
+            </button>
+          </div>
+        </Modal>
+      )}
+      {leaveTarget && (
+        <Modal title="Leave cluster" onClose={() => setLeaveTarget(null)}>
+          <p style={{ margin: 0 }}>
+            Leave <strong>{leaveTarget.name}</strong>? You will lose access to its
+            nodes until an owner invites you back.
+          </p>
+          {dialogError && <div className="form-error" role="alert">{dialogError}</div>}
+          <div className="modal-foot">
+            <button className="secondary" onClick={() => setLeaveTarget(null)}>
+              Cancel
+            </button>
+            <button className="danger" disabled={dialogBusy} onClick={() => void onLeaveCluster()}>
+              {dialogBusy ? "Leaving…" : "Leave cluster"}
             </button>
           </div>
         </Modal>

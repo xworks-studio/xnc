@@ -33,6 +33,7 @@ type desktopOpenResp struct {
 	ExpiresAt time.Time         `json:"expiresAt"`
 	WTURL     string            `json:"wtUrl"`
 	WSURL     string            `json:"wsUrl"`
+	ViewOnly  bool              `json:"viewOnly"`
 	Lease     *desktopLeaseResp `json:"lease"`
 }
 
@@ -235,9 +236,8 @@ func TestDesktopRelayOnlyNoRelay(t *testing.T) {
 	assert.Equal(t, proto.CodeRtvNoRelay, e.Error.Code)
 }
 
-// TestDesktopRBAC：Scenario F——owner/operator → 202；viewer → 403 FORBIDDEN；
-// 非成员 → 404 NODE_NOT_FOUND。desktop 每节点并发有限（默认 4）：每个 202
-// 后关闭会话再试下一个角色，避免名额挤占混入断言。
+// TestDesktopRBAC：owner/operator/viewer → 202（viewer 为只读观战）；
+// 非成员 → 404 NODE_NOT_FOUND。
 func TestDesktopRBAC(t *testing.T) {
 	f := newRBACFixture(t)
 	path := "/api/nodes/" + f.nodeID + "/desktop"
@@ -245,10 +245,8 @@ func TestDesktopRBAC(t *testing.T) {
 		code, errCode := f.post(t, f.tokens[user], path, `{}`)
 		var want int
 		switch user {
-		case "owner", "operator":
+		case "owner", "operator", "viewer":
 			want = 202
-		case "viewer":
-			want = 403
 		default:
 			want = 404
 		}
@@ -258,8 +256,6 @@ func TestDesktopRBAC(t *testing.T) {
 			for _, s := range f.env.Sess.SessionsOf(mustUUID(f.nodeID), proto.KindDesktop) {
 				f.env.Sess.NotifyClose(s.ID, "rbac-test")
 			}
-		case 403:
-			assert.Equal(t, proto.CodeForbidden, errCode, user)
 		case 404:
 			assert.Equal(t, proto.CodeNodeNotFound, errCode, user)
 		}
@@ -267,13 +263,13 @@ func TestDesktopRBAC(t *testing.T) {
 }
 
 // TestDesktopLease（RTV 后语义）：① 首会话 202 + lease{granted:true,
-// leaseId}（server 侧簿记，relay input 门控键——不再嵌入 agent params）；
-// ② 第二会话（并发上限内）202 + granted:false（view-only）；③ viewer
-// 403（RBAC 层拒绝）；④ 持有者关闭 → 约 → 新会话授予（仲裁移交闭环）。
+// leaseId}；② 第二会话（并发上限内）202 + granted:false（view-only）；
+// ③ viewer 202 + viewOnly:true + granted:false（永不占约，票据 cap=false）；
+// ④ 持有者关闭 → 约释放 → 新 operator/owner 会话可再获约。
 func TestDesktopLease(t *testing.T) {
 	f := newRBACFixture(t)
 	ctrl := dialControl(t, f.env, f.nodeID)
-	openCh := captureManySessionOpens(t, ctrl, 3)
+	openCh := captureManySessionOpens(t, ctrl, 4)
 	path := "/api/nodes/" + f.nodeID + "/desktop"
 
 	postDesk := func(tok string) (*desktopOpenResp, int) {
@@ -292,11 +288,10 @@ func TestDesktopLease(t *testing.T) {
 	require.Equal(t, 202, code)
 	require.NotNil(t, body.Lease)
 	assert.True(t, body.Lease.Granted)
+	assert.False(t, body.ViewOnly)
 	assert.Len(t, body.Lease.LeaseID, 16)
 	select {
 	case so := <-openCh:
-		// params 绝不携带 leaseId/capability（agent 不感知输入权限；
-		// relay 门控按 manager 的 desktopLeases 表判定）。
 		assert.NotContains(t, string(so.Params), "leaseId")
 		assert.NotContains(t, string(so.Params), "capabilities")
 	case <-time.After(3 * time.Second):
@@ -309,17 +304,25 @@ func TestDesktopLease(t *testing.T) {
 	require.NotNil(t, body2.Lease)
 	assert.False(t, body2.Lease.Granted, "second concurrent session must be view-only")
 
-	// ③ viewer：RBAC 拒绝（403）。
-	_, code = postDesk(f.tokens["viewer"])
-	assert.Equal(t, 403, code)
+	// ③ viewer：放行只读观战（202 + viewOnly=true + lease.granted=false）。
+	bodyV, code := postDesk(f.tokens["viewer"])
+	require.Equal(t, 202, code)
+	require.NotNil(t, bodyV.Lease)
+	assert.True(t, bodyV.ViewOnly)
+	assert.False(t, bodyV.Lease.Granted)
 
-	// 持有者关闭 → 约 → 新会话授予。SessionsOf 是 map 序遍历（随机序），
-	// 全部关闭使断言与遍历顺序无关。
+	// 持有者关闭 → 约释放 → 新会话授予。
 	for _, s := range f.env.Sess.SessionsOf(mustUUID(f.nodeID), proto.KindDesktop) {
 		f.env.Sess.NotifyClose(s.ID, "test")
 	}
+	// 先由 viewer 打开 → 仍不得抢占 lease，紧随其后的 owner 仍获约。
+	bodyV2, code := postDesk(f.tokens["viewer"])
+	require.Equal(t, 202, code)
+	assert.True(t, bodyV2.ViewOnly)
+	assert.False(t, bodyV2.Lease.Granted)
+
 	body3, code := postDesk(f.tokens["owner"])
 	require.Equal(t, 202, code)
 	require.NotNil(t, body3.Lease)
-	assert.True(t, body3.Lease.Granted, "lease must be re-grantable after holder close")
+	assert.True(t, body3.Lease.Granted, "lease must be grantable even while a viewer is watching")
 }

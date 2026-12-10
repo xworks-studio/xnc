@@ -32,9 +32,8 @@ func (h *handlers) moveNode(w http.ResponseWriter, r *http.Request) {
 		respondError(w, proto.Err(404, proto.CodeNodeNotFound, "node not found"))
 		return
 	}
-	node, err := h.st.Q().GetNodeByID(r.Context(), nodeID)
-	if err != nil {
-		respondError(w, proto.Err(404, proto.CodeNodeNotFound, "node not found"))
+	node, ok := h.requireMinRoleIgnoreDisabled(w, r, nodeID, "owner")
+	if !ok {
 		return
 	}
 	var req struct{ Target string }
@@ -42,7 +41,7 @@ func (h *handlers) moveNode(w http.ResponseWriter, r *http.Request) {
 		respondError(w, proto.Err(400, proto.CodeInternal, "target required"))
 		return
 	}
-	target, apiErr := h.resolveCluster(r, req.Target)
+	target, _, apiErr := h.authorizeClusterRole(r, req.Target, "owner")
 	if apiErr != nil {
 		respondError(w, apiErr)
 		return
@@ -50,15 +49,6 @@ func (h *handlers) moveNode(w http.ResponseWriter, r *http.Request) {
 	if target.ID == node.ClusterID {
 		respondError(w, proto.Err(400, proto.CodeInternal, "node already in target cluster"))
 		return
-	}
-	// 双 owner：源（忽略 disabled，与 disable/enable 同款信任）与目标。
-	for _, cid := range [2]uuid.UUID{node.ClusterID, target.ID} {
-		if role, err := h.st.Q().GetMemberRole(r.Context(), sqlc.GetMemberRoleParams{
-			ClusterID: cid, UserID: u.ID,
-		}); err != nil || role != "owner" {
-			respondError(w, proto.Err(403, proto.CodeForbidden, "owner role required in both clusters"))
-			return
-		}
 	}
 	// 前置友好检查（message 带占用 cluster 名；唯一索引兜底并发窗口）。
 	if name, err := h.st.Q().GetMachineIDConflictCluster(r.Context(),

@@ -12,14 +12,26 @@ import (
 )
 
 const countNodesInOwnedClusters = `-- name: CountNodesInOwnedClusters :one
-SELECT count(*) FROM nodes n JOIN clusters c ON c.id = n.cluster_id
-WHERE c.owner_id = $1
+SELECT count(*) FROM nodes n
+JOIN clusters c ON c.id = n.cluster_id
+WHERE (
+    EXISTS (
+        SELECT 1 FROM cluster_members cm
+        WHERE cm.cluster_id = c.id AND cm.user_id = $1 AND cm.role = 'owner'
+    )
+    OR c.owner_id = $1
+)
+AND NOT EXISTS (
+    SELECT 1 FROM cluster_members cm2
+    WHERE cm2.cluster_id = c.id AND cm2.role = 'owner' AND cm2.user_id <> $1
+)
 `
 
-// 删除用户前置检查：用户名下（owner_id 归属）集群仍挂节点则 409 拒绝——
-// 节点是资产，删除用户不得连带吞掉机器注册记录。
-func (q *Queries) CountNodesInOwnedClusters(ctx context.Context, ownerID uuid.UUID) (int64, error) {
-	row := q.db.QueryRow(ctx, countNodesInOwnedClusters, ownerID)
+// 删除用户前置检查：仅统计“该用户是唯一剩余 owner”的集群下的节点（以
+// cluster_members.role='owner' 为归属唯一事实源，而非陈旧的 clusters.owner_id）。
+// 已有其他现任 owner 的团队集群不阻塞删用户，也不受牵连。
+func (q *Queries) CountNodesInOwnedClusters(ctx context.Context, userID uuid.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, countNodesInOwnedClusters, userID)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
@@ -67,13 +79,24 @@ func (q *Queries) CreateUserByEmail(ctx context.Context, arg CreateUserByEmailPa
 }
 
 const deleteOwnedClusters = `-- name: DeleteOwnedClusters :execrows
-DELETE FROM clusters WHERE owner_id = $1
+DELETE FROM clusters c
+WHERE (
+    EXISTS (
+        SELECT 1 FROM cluster_members cm
+        WHERE cm.cluster_id = c.id AND cm.user_id = $1 AND cm.role = 'owner'
+    )
+    OR c.owner_id = $1
+)
+AND NOT EXISTS (
+    SELECT 1 FROM cluster_members cm2
+    WHERE cm2.cluster_id = c.id AND cm2.role = 'owner' AND cm2.user_id <> $1
+)
 `
 
-// 删除用户时清掉其名下（此时必然已无节点）的集群行：membership 级联，
-// enrollment token 经 0006 的 ON DELETE CASCADE 级联。
-func (q *Queries) DeleteOwnedClusters(ctx context.Context, ownerID uuid.UUID) (int64, error) {
-	result, err := q.db.Exec(ctx, deleteOwnedClusters, ownerID)
+// 删除用户时仅清理“该用户是唯一剩余 owner（或已无其他 owner）”的空集群
+// （此时必无节点）：membership 与 enrollment_tokens 级联清理。
+func (q *Queries) DeleteOwnedClusters(ctx context.Context, userID uuid.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteOwnedClusters, userID)
 	if err != nil {
 		return 0, err
 	}
@@ -125,6 +148,31 @@ func (q *Queries) ListUsers(ctx context.Context) ([]User, error) {
 		return nil, err
 	}
 	return items, nil
+}
+
+const transferOwnedClusters = `-- name: TransferOwnedClusters :execrows
+UPDATE clusters c
+SET owner_id = (
+    SELECT cm.user_id FROM cluster_members cm
+    WHERE cm.cluster_id = c.id AND cm.role = 'owner' AND cm.user_id <> $1
+    ORDER BY cm.created_at ASC
+    LIMIT 1
+)
+WHERE c.owner_id = $1
+  AND EXISTS (
+      SELECT 1 FROM cluster_members cm
+      WHERE cm.cluster_id = c.id AND cm.role = 'owner' AND cm.user_id <> $1
+  )
+`
+
+// 删除用户前：对仍挂在该用户名下（owner_id=$1）但已有其他现任 owner 的团队
+// 集群，将 clusters.owner_id 过户给最早加入的其他 owner，保全集群且满足 FK。
+func (q *Queries) TransferOwnedClusters(ctx context.Context, userID uuid.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, transferOwnedClusters, userID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const updateUserIsAdmin = `-- name: UpdateUserIsAdmin :execrows

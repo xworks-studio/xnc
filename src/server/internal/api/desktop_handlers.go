@@ -60,10 +60,19 @@ func (h *handlers) desktopStart(w http.ResponseWriter, r *http.Request) {
 			"desktop sessions require RTV; server has no XNC_RTV_ENDPOINT configuration"))
 		return
 	}
-	if _, err := uuid.Parse(chi.URLParam(r, "id")); err != nil {
+	nodeUUID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
 		respondError(w, proto.Err(404, proto.CodeNodeNotFound, "node not found"))
 		return
 	}
+	// 放行 viewer+ 只读观战：viewer 获 view-only 票据（cap.control=false,
+	// cap.input=false，由 relay 离线硬拦截键鼠输入与 takeControl）；
+	// operator/owner 获完整控制能力。
+	_, role, ok := h.requireMinRoleWithRole(w, r, nodeUUID, "viewer")
+	if !ok {
+		return
+	}
+	canControl := roleRank[role] >= roleRank["operator"]
 
 	r.Body = http.MaxBytesReader(w, r.Body, desktopBodyMaxBytes)
 	var req desktopReq
@@ -178,34 +187,38 @@ func (h *handlers) desktopStart(w http.ResponseWriter, r *http.Request) {
 	}
 
 	name := h.viewerName(r)
-	h.startSession(w, r, proto.KindDesktop, params, "desktop.open", "desktop.close",
-		map[string]any{"wtUrl": wtURL, "wsUrl": wsURL},
-		nil,
+	var auditExtra map[string]string
+	if !canControl {
+		auditExtra = map[string]string{"viewOnly": "true"}
+	}
+	h.startSessionWithMinRole(w, r, "viewer", proto.KindDesktop, params, "desktop.open", "desktop.close",
+		map[string]any{"wtUrl": wtURL, "wsUrl": wsURL, "viewOnly": !canControl},
+		auditExtra,
 		func(res *session.CreateResult) map[string]any {
 			out := map[string]any{"lease": map[string]any{
 				// lease 判定随 202 下发（manager 侧簿记，granted=false =
 				// view-only 提示；实际门控以 relay 仲裁机的 controlState 为准）。
 				"granted": res.LeaseGranted, "leaseId": res.LeaseID,
 			}}
-			// viewer 张票（会话粒度）覆盖响应 token：web/rtvload 不感知变化，
-			// 仍以 ?token= 连腿。P1 caps：operator 恒可控可输入（RBAC 门已由
-			// startSession 把守），能力差异化留给后续策略演进。
+			// viewer 张票（会话粒度）按真实角色写入能力位：viewer 角色
+			// control=false, input=false（relay 侧离线硬门控）；operator+ 恒 true。
 			vtok, err := h.rtvSign.ViewerTicket(res.Session.ID, nodeID,
-				rid, name, true, true, viewerTicketTTL)
+				rid, name, canControl, canControl, viewerTicketTTL)
 			if err != nil {
 				slog.Error("rtv: mint viewer ticket failed", "err", err)
 				return out
 			}
 			out["token"] = vtok
-			// 被动首约（manager 先到先得语义的 relay 侧等价物）：仅空闲时
-			// 授予。内嵌直调本地仲裁机；外置 relay 经控制连接下发
-			// RELAY_SESSION_GRANT（2026-09-11 起，UX 对齐）。
-			if rid == rtv.EmbeddedRelayID {
-				if h.rtv != nil {
-					h.rtv.Hub.Arbiter().Grant(nodeID, res.Session.ID, name)
+			// 被动首约（仅对具备控制权的 operator+ 且刚获得 lease 的会话授予；
+			// viewer 只读会话永不授予控制权）。
+			if canControl && res.LeaseGranted {
+				if rid == rtv.EmbeddedRelayID {
+					if h.rtv != nil {
+						h.rtv.Hub.Arbiter().Grant(nodeID, res.Session.ID, name)
+					}
+				} else if h.pool != nil {
+					h.pool.SessionGrant(rid, nodeID, res.Session.ID, name)
 				}
-			} else if h.pool != nil {
-				h.pool.SessionGrant(rid, nodeID, res.Session.ID, name)
 			}
 			out["candidates"] = candidates
 			return out

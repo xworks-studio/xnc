@@ -539,19 +539,13 @@ export default function NodeDetail() {
 
         {node.platform !== "linux" && (
           <>
-            {canOperate ? (
-              <Link className="btn" to={`/desktop/${node.id}`}>
-                Live Desktop
-              </Link>
-            ) : (
-              <button
-                type="button"
-                disabled
-                title="Viewer role cannot open desktop sessions (operator role required)"
-              >
-                Live Desktop
-              </button>
-            )}
+            <Link
+              className="btn"
+              to={`/desktop/${node.id}`}
+              title={isViewer ? "Watch screen in view-only mode (viewer role)" : undefined}
+            >
+              {isViewer ? "Live Desktop (view-only)" : "Live Desktop"}
+            </Link>
             <button type="button" className="secondary" onClick={() => setShowRdp((v) => !v)}>
               {showRdp ? "Hide Windows RDP" : "Windows RDP"}
             </button>
@@ -587,8 +581,9 @@ export default function NodeDetail() {
 
       {isViewer && (
         <div className="rbac-hint" role="note">
-          Read-only access (<strong>viewer</strong> role in {node.cluster}) — operator role or
-          higher is required to use Terminal, Live Desktop, Quick Exec, or File Transfer.
+          Read-only access (<strong>viewer</strong> role in {node.cluster}) — you can watch
+          Live Desktop in view-only mode; operator role or higher is required for Terminal,
+          Quick Exec, or File Transfer.
         </div>
       )}
 

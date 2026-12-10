@@ -97,6 +97,12 @@ func (h *handlers) addMember(w http.ResponseWriter, r *http.Request) {
 		respondError(w, proto.Err(400, proto.CodeInternal, "role must be owner, operator or viewer"))
 		return
 	}
+	// 个人默认集群保护：可邀请协作者（operator/viewer），但禁止新增外部 owner，
+	// 防止个人集群归属权被外部协作者反向剥夺。
+	if c.Personal && req.Role == "owner" {
+		respondError(w, proto.Err(400, proto.CodeInternal, "personal cluster cannot have additional owners"))
+		return
+	}
 	var uid uuid.UUID
 	switch {
 	case req.Email != "":
@@ -159,24 +165,37 @@ func (h *handlers) withMembershipLock(ctx context.Context, clusterID uuid.UUID,
 	return tx.Commit(ctx)
 }
 
-// removeMember 处理 DELETE /api/clusters/{id}/members/{userId}：仅 owner；
-// 最后一个 owner 不可删（条件删除 + membership 锁串行，防并发双删清光
-// owner——0005 顺手修掉原查-删分离窗口）；非成员删除幂等 204；审计
-// cluster.member.remove {user_id}。
+// removeMember 处理 DELETE /api/clusters/{id}/members/{userId}：
+//   - {userId} 可为具体 UUID 或 "me"（自助退组简写）；
+//   - 删他人：仅 owner（非成员 404，非 owner 403）；
+//   - 自助退组（target == 当前用户）：任意成员可退出（受最后 owner 守卫保护，
+//     个人默认集群唯一 owner 不可自退）；
+//   - 审计 cluster.member.leave（自退）或 cluster.member.remove（移除他人）。
 func (h *handlers) removeMember(w http.ResponseWriter, r *http.Request) {
-	c, apiErr := h.authorizeClusterOwner(r, chi.URLParam(r, "id"))
+	u := auth.UserFrom(r.Context())
+	rawID := chi.URLParam(r, "userId")
+	var uid uuid.UUID
+	if rawID == "me" {
+		uid = u.ID
+	} else {
+		var err error
+		uid, err = uuid.Parse(rawID)
+		if err != nil {
+			respondError(w, proto.Err(400, proto.CodeInternal, "invalid user id"))
+			return
+		}
+	}
+	minRole := "owner"
+	if uid == u.ID {
+		minRole = "viewer"
+	}
+	c, _, apiErr := h.authorizeClusterRole(r, chi.URLParam(r, "id"), minRole)
 	if apiErr != nil {
 		respondError(w, apiErr)
 		return
 	}
-	u := auth.UserFrom(r.Context())
-	uid, err := uuid.Parse(chi.URLParam(r, "userId"))
-	if err != nil {
-		respondError(w, proto.Err(400, proto.CodeInternal, "invalid user id"))
-		return
-	}
 	var n int64
-	err = h.withMembershipLock(r.Context(), c.ID, func(q *sqlc.Queries) error {
+	err := h.withMembershipLock(r.Context(), c.ID, func(q *sqlc.Queries) error {
 		var derr error
 		n, derr = q.RemoveMemberGuarded(r.Context(), sqlc.RemoveMemberGuardedParams{
 			ClusterID: c.ID, UserID: uid,
@@ -198,7 +217,11 @@ func (h *handlers) removeMember(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	h.auditMember(r, u.ID, c.ID, "cluster.member.remove",
+	action := "cluster.member.remove"
+	if uid == u.ID {
+		action = "cluster.member.leave"
+	}
+	h.auditMember(r, u.ID, c.ID, action,
 		map[string]string{"user_id": uid.String()})
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -222,6 +245,10 @@ func (h *handlers) updateMemberRole(w http.ResponseWriter, r *http.Request) {
 	var req struct{ Role string }
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !validRoles[req.Role] {
 		respondError(w, proto.Err(400, proto.CodeInternal, "role must be owner, operator or viewer"))
+		return
+	}
+	if c.Personal && req.Role == "owner" && uid != c.OwnerID {
+		respondError(w, proto.Err(400, proto.CodeInternal, "personal cluster cannot promote another owner"))
 		return
 	}
 	old, err := h.st.Q().GetMemberRole(r.Context(), sqlc.GetMemberRoleParams{

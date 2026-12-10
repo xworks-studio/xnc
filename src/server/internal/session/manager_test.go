@@ -522,3 +522,22 @@ func TestListActiveAndHas(t *testing.T) {
 	assert.Equal(t, proto.KindComputerUse, byID[r2.Session.ID].Kind)
 	assert.True(t, byID[r2.Session.ID].RelayRouted)
 }
+
+func TestCreateDesktopViewOnlySkipsLease(t *testing.T) {
+	id, m := onlineMgr(t)
+	defer m.Close()
+
+	// viewer 只读会话（allowLease=false）：不授予输入约，不占用节点控制权。
+	vRes, apiErr := m.CreateDesktop(id, uuid.New(), []byte(`{}`), false)
+	require.Nil(t, apiErr)
+	assert.False(t, vRes.LeaseGranted)
+	assert.Empty(t, vRes.LeaseID)
+	sid, _ := m.DesktopLeaseOf(id)
+	assert.Empty(t, sid)
+
+	// 随后的 operator 会话（allowLease=true）仍可顺利拿到首个输入约。
+	opRes, apiErr := m.CreateDesktop(id, uuid.New(), []byte(`{}`), true)
+	require.Nil(t, apiErr)
+	assert.True(t, opRes.LeaseGranted)
+	assert.NotEmpty(t, opRes.LeaseID)
+}

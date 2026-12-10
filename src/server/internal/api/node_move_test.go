@@ -143,8 +143,8 @@ func TestNodeMovePermissions(t *testing.T) {
 	// operator（源非 owner）→ 403。
 	assert.Equal(t, 403, doJSON(t, srv.URL, "POST", "/api/nodes/"+nodeID+"/move", opTok,
 		`{"target":"bobs"}`).StatusCode)
-	// bob（目标 owner 但源非成员）→ 403。
-	assert.Equal(t, 403, doJSON(t, srv.URL, "POST", "/api/nodes/"+nodeID+"/move", bobTok,
+	// bob（目标 owner 但源非成员）→ 404（统一防枚举，隐藏源节点存在性）。
+	assert.Equal(t, 404, doJSON(t, srv.URL, "POST", "/api/nodes/"+nodeID+"/move", bobTok,
 		`{"target":"bobs"}`).StatusCode)
 
 	// admin（双 owner：default + 自建的 admin-target）move 成功；随后另一台

@@ -137,6 +137,23 @@ func TestDeleteUser(t *testing.T) {
 		`SELECT count(*) FROM audit_logs WHERE action='user.create' AND metadata::text LIKE '%gone@t.local%'`).
 		Scan(&kept))
 	assert.GreaterOrEqual(t, kept, 1, "audit history survives user deletion")
+
+	// 5) 多 owner 团队集群过户保护：creator 建团队集群并拉 coOwner 为 owner，
+	// 团队集群下挂节点；删除 creator 必须成功（不被 409 阻塞，也不误删团队
+	// 集群），团队集群与节点完好留存且 clusters.owner_id 自动过户给 coOwner。
+	creatorID, creatorTok := createUserViaAPI(t, srv.URL, admin, "creator@t.local", "Creator")
+	coOwnerID, coOwnerTok := createUserViaAPI(t, srv.URL, admin, "coowner@t.local", "CoOwner")
+	teamID := createOwnedCluster(t, srv, creatorTok, "shared-team")
+	require.Equal(t, 201, doJSON(t, srv.URL, "POST", "/api/clusters/"+teamID+"/members",
+		creatorTok, `{"user_id":"`+coOwnerID+`","role":"owner"}`).StatusCode)
+	teamNodeID := enrollMachine(t, srv, creatorTok, teamID, "TEAM-NODE-1", "mid-shared-team-1")
+
+	require.Equal(t, 204, doJSON(t, srv.URL, "DELETE", "/api/users/"+creatorID, admin, "").StatusCode)
+	var newOwnerID string
+	require.NoError(t, env.Store.Pool().QueryRow(t.Context(),
+		`SELECT owner_id::text FROM clusters WHERE id=$1`, teamID).Scan(&newOwnerID))
+	assert.Equal(t, coOwnerID, newOwnerID, "team cluster owner_id must transfer to surviving co-owner")
+	assert.Equal(t, 200, doJSON(t, srv.URL, "GET", "/api/nodes/"+teamNodeID, coOwnerTok, "").StatusCode)
 }
 
 // doLogin 便利：登录拿 token（不依赖 createUserViaAPI 的返回）。

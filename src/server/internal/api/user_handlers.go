@@ -283,6 +283,10 @@ func (h *handlers) deleteUser(w http.ResponseWriter, r *http.Request) {
 		if n > 0 {
 			return &userOwnsNodesErr{}
 		}
+		// 团队集群（已有其他现任 owner）过户 owner_id，避免被误删或触发 FK 冲突。
+		if _, terr := q.TransferOwnedClusters(r.Context(), uid); terr != nil {
+			return terr
+		}
 		if _, terr := q.DeleteOwnedClusters(r.Context(), uid); terr != nil {
 			return terr
 		}

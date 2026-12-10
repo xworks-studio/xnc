@@ -175,6 +175,16 @@ func newToken() string {
 }
 
 func (m *Manager) Create(nodeID, userID uuid.UUID, kind string, params json.RawMessage) (*CreateResult, *proto.APIError) {
+	return m.create(nodeID, userID, kind, params, kind == proto.KindDesktop)
+}
+
+// CreateDesktop 创建桌面会话并按 allowLease 决定是否允许参与输入约竞争
+// （viewer 只读观战传 allowLease=false，永不抢占节点输入 lease）。
+func (m *Manager) CreateDesktop(nodeID, userID uuid.UUID, params json.RawMessage, allowLease bool) (*CreateResult, *proto.APIError) {
+	return m.create(nodeID, userID, proto.KindDesktop, params, allowLease)
+}
+
+func (m *Manager) create(nodeID, userID uuid.UUID, kind string, params json.RawMessage, allowDesktopLease bool) (*CreateResult, *proto.APIError) {
 	if !m.reg.Online(nodeID.String()) {
 		return nil, proto.Err(409, proto.CodeNodeOffline, "node is offline")
 	}
@@ -227,10 +237,10 @@ func (m *Manager) Create(nodeID, userID uuid.UUID, kind string, params json.RawM
 	}
 	m.sessions[s.ID] = s
 	var res CreateResult
-	if kind == proto.KindDesktop {
+	if kind == proto.KindDesktop && allowDesktopLease {
 		// per-node lease 仲裁（spec §11.1）：RTV 后 lease 为 server 侧簿记
 		// （relay 的 input 门控按 desktopLeases 表判定持有会话），不再
-		// 写入 agent params——agent 不感知输入权限。
+		// 写入 agent params——agent 不感知输入权限。viewer 只读会话跳过授予。
 		if leaseID, ok := m.grantDesktopLeaseLocked(s, time.Now()); ok {
 			res.LeaseGranted, res.LeaseID = true, leaseID
 		}
