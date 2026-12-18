@@ -1,4 +1,4 @@
-/** hudStats 纯函数单元测试：差分速率、边界防护、格式化与控制权状态映射。 */
+/** hudStats 纯函数单元测试：差分速率、边界防护、格式化与统一英文控制权状态映射。 */
 import { describe, expect, it } from "vitest";
 import {
   computeHudRates,
@@ -23,14 +23,12 @@ describe("computeHudRates", () => {
     const prev = { pkts: 100, bytes: 1_000_000, decoded: 60, timestampMs: 1000 };
     const curr = { pkts: 520, bytes: 2_250_000, decoded: 120, timestampMs: 2000 };
     const rates = computeHudRates(prev, curr);
-    // 1,250,000 bytes * 8 / 1e6 / 1s = 10.0 Mbps
     expect(rates.mbps).toBeCloseTo(10.0, 5);
     expect(rates.pktRate).toBe(420);
     expect(rates.fps).toBe(60);
   });
 
   it("normalizes rates over non-1s intervals (500ms and 2000ms)", () => {
-    // 500ms 窗口：500KB → 8 Mbps，200 pkts → 400 pkt/s，15 frames → 30 fps
     const halfSec = computeHudRates(
       { pkts: 0, bytes: 0, decoded: 0, timestampMs: 1000 },
       { pkts: 200, bytes: 500_000, decoded: 15, timestampMs: 1500 },
@@ -39,7 +37,6 @@ describe("computeHudRates", () => {
     expect(halfSec.pktRate).toBe(400);
     expect(halfSec.fps).toBe(30);
 
-    // 2000ms 窗口：1MB → 4 Mbps，600 pkts → 300 pkt/s，120 frames → 60 fps
     const twoSec = computeHudRates(
       { pkts: 10, bytes: 100, decoded: 5, timestampMs: 2000 },
       { pkts: 610, bytes: 1_000_100, decoded: 125, timestampMs: 4000 },
@@ -79,24 +76,32 @@ describe("formatters", () => {
 });
 
 describe("describeControlState", () => {
-  it("maps null, idle, self (active/paused), and other holders clearly", () => {
-    expect(describeControlState(null, "s1", false).label).toContain("等待同步");
-    expect(describeControlState({ holder: "", name: "" }, "s1", false).label).toContain("空闲");
+  it("maps null, idle, self (active/paused), and other holders clearly in English", () => {
+    expect(describeControlState(null, "s1", false).label).toBe("Control: Syncing");
+    expect(describeControlState({ holder: "", name: "" }, "s1", false).label).toBe("Control: Idle");
 
     const selfActive = describeControlState({ holder: "s1", name: "Me" }, "s1", true);
     expect(selfActive.tone).toBe("ok");
-    expect(selfActive.label).toContain("控制中");
+    expect(selfActive.label).toBe("Control: You (active)");
 
     const selfPaused = describeControlState({ holder: "s1", name: "Me" }, "s1", false);
     expect(selfPaused.tone).toBe("ok");
-    expect(selfPaused.label).toContain("已持控");
+    expect(selfPaused.label).toBe("Control: You (paused)");
 
     const otherNamed = describeControlState({ holder: "s2", name: "Alice" }, "s1", false);
     expect(otherNamed.tone).toBe("warn");
-    expect(otherNamed.label).toBe("控制：Alice");
+    expect(otherNamed.label).toBe("Control: Alice");
 
     const otherAnon = describeControlState({ holder: "s2", name: "" }, "s1", false);
     expect(otherAnon.tone).toBe("warn");
-    expect(otherAnon.label).toBe("控制：其他用户");
+    expect(otherAnon.label).toBe("Control: Other user");
+
+    const viewerIdle = describeControlState({ holder: "", name: "" }, "s1", false, true);
+    expect(viewerIdle.tone).toBe("warn");
+    expect(viewerIdle.label).toBe("View-only");
+
+    const viewerWatchingOther = describeControlState({ holder: "s2", name: "Alice" }, "s1", false, true);
+    expect(viewerWatchingOther.tone).toBe("warn");
+    expect(viewerWatchingOther.label).toBe("View-only · Alice");
   });
 });

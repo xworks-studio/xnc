@@ -59,6 +59,7 @@ interface DesktopOpenResp {
   expiresAt: string;
   wtUrl: string;
   wsUrl: string;
+  viewOnly?: boolean;
   lease: { granted: boolean; leaseId: string };
   // relay 候选（relay-plane）：同一 relay 的传输变体，wt 在前。旧形态
   // 服务器不带此字段 → 走 wtUrl/wsUrl 既有逻辑（零行为变化）。
@@ -122,16 +123,16 @@ function hexTo32Bytes(hex: string): Uint8Array<ArrayBuffer> | null {
 /** 区域代码 → 中文展示（relay 注册的区域标识，Aliyun 域内常见值；
  * 未知代码原样显示，空 = 连接方未提供（旧形态服务器）→ "–"）。 */
 const REGION_LABELS: Record<string, string> = {
-  "cn-hangzhou": "杭州",
-  "cn-shanghai": "上海",
-  "cn-beijing": "北京",
-  "cn-shenzhen": "深圳",
-  "cn-guangzhou": "广州",
-  "cn-qingdao": "青岛",
-  "cn-zhangjiakou": "张家口",
-  "cn-huhehaote": "呼和浩特",
-  "cn-chengdu": "成都",
-  "cn-hongkong": "香港",
+  "cn-hangzhou": "Hangzhou",
+  "cn-shanghai": "Shanghai",
+  "cn-beijing": "Beijing",
+  "cn-shenzhen": "Shenzhen",
+  "cn-guangzhou": "Guangzhou",
+  "cn-qingdao": "Qingdao",
+  "cn-zhangjiakou": "Zhangjiakou",
+  "cn-huhehaote": "Hohhot",
+  "cn-chengdu": "Chengdu",
+  "cn-hongkong": "Hong Kong",
 };
 const regionLabel = (r: string) => (r ? (REGION_LABELS[r] ?? r) : "–");
 
@@ -170,6 +171,7 @@ export default function DesktopLive() {
   } | null>(null);
   const [selfSessionId, setSelfSessionId] = useState("");
   const selfSessionRef = useRef("");
+  const [viewOnly, setViewOnly] = useState(false);
   const [inputOn, setInputOn] = useState(false);
   const [statsOpen, setStatsOpen] = useState(false);
   const [isFs, setIsFs] = useState(false);
@@ -189,7 +191,7 @@ export default function DesktopLive() {
   const [sasBusy, setSasBusy] = useState(false);
   const [sasMsg, setSasMsg] = useState<string | null>(null);
   const sendSas = async () => {
-    if (sasBusy) return;
+    if (sasBusy || viewOnly) return;
     setSasBusy(true);
     const flash = (m: string) => {
       setSasMsg(m);
@@ -200,11 +202,11 @@ export default function DesktopLive() {
         `/api/nodes/${encodeURIComponent(nodeId)}/desktop/sas`,
         { method: "POST", body: "{}" },
       );
-      if (r.ok && !r.hr) flash("已发送（等待安全桌面呈现）");
-      else if (r.ok) flash(`已发送，但 hr=0x${(r.hr ?? 0).toString(16)}（可能被策略拒绝）`);
-      else flash(`节点拒绝：${r.code || r.err || "未知错误"}`);
+      if (r.ok && !r.hr) flash("SAS sent (waiting for secure desktop)");
+      else if (r.ok) flash(`SAS sent, hr=0x${(r.hr ?? 0).toString(16)} (may be blocked by policy)`);
+      else flash(`Rejected by node: ${r.code || r.err || "unknown error"}`);
     } catch (e) {
-      flash(`发送失败：${e instanceof Error ? e.message : String(e)}`);
+      flash(`Failed to send: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setSasBusy(false);
     }
@@ -333,14 +335,14 @@ export default function DesktopLive() {
         // 新 token/端点）再跑一轮完整重试循环；REPOST_ROUNDS 轮烧尽后
         // 才维持现有失败 UI。epoch 递增本身即触发 effect 重跑（re-POST）。
         if (repostRef.current >= REPOST_ROUNDS) {
-          setFatalMsg("连接重试次数用尽；请检查网络后重试。");
+          setFatalMsg("Connection retries exhausted; check network and retry.");
           setPhase("fatal");
           return;
         }
         repostRef.current += 1;
         retryRef.current = 0;
         log(
-          `重试烧尽，${REPOST_THROTTLE_MS / 1000}s 后重建会话（第 ${repostRef.current}/${REPOST_ROUNDS} 轮）`,
+          `Retries exhausted, rebuilding session in ${REPOST_THROTTLE_MS / 1000}s (round ${repostRef.current}/${REPOST_ROUNDS})`,
         );
         window.setTimeout(() => {
           if (!cancelled) setEpoch((e) => e + 1);
@@ -382,15 +384,15 @@ export default function DesktopLive() {
         if (done) {
           remoteClipRef.current = done.text;
           setRemoteClipLen(done.text.length);
-          setClipNotice(`远程剪贴板已更新（${done.text.length} 字符）`);
+          setClipNotice(`Remote clipboard updated (${done.text.length} chars)`);
           // 机会性写本地剪贴板：无活跃手势时浏览器会拒（静默失败），通知
-          // 条上的“复制到本地”按钮（点击=手势）是稳定路径
+          // 条上的“Copy locally”按钮（点击=手势）是稳定路径
           navigator.clipboard?.writeText(done.text).catch(() => {});
-          log(`远程剪贴板更新：${done.text.length} 字符`);
+          log(`Remote clipboard synced: ${done.text.length} chars`);
         }
       } else if (ev === "text-end") {
         if (v.truncated === true) {
-          setClipNotice("远程剪贴板已更新（超 256KiB 已截断）");
+          setClipNotice("Remote clipboard updated (truncated at 256 KiB)");
         }
       } else if (ev === "set-ack") {
         const seq = Number(v.seq);
@@ -408,9 +410,9 @@ export default function DesktopLive() {
             for (const [code, kind] of seq2) {
               sendCtrl({ type: "input", event: "keyboard", kind, code });
             }
-            log("粘贴完成（远端剪贴板已写入并注入 Ctrl+V）");
+            log("Paste completed (remote clipboard set & Ctrl+V injected)");
           } else {
-            setClipNotice("远端剪贴板写入失败，粘贴未执行");
+            setClipNotice("Failed to write remote clipboard; paste aborted");
             log("clipboard set-ack: host write failed");
           }
         }
@@ -422,7 +424,7 @@ export default function DesktopLive() {
         case "config":
           config = v as unknown as HostConfig;
           setCodecInfo(
-            `H.264 ${config.width}×${config.height}@${config.fps} · ${config.encoder}${config.encoderHw ? " 硬编" : ""} · FEC ${config.fecPercentage}%`,
+            `H.264 ${config.width}×${config.height}@${config.fps} · ${config.encoder}${config.encoderHw ? " HW" : ""} · FEC ${config.fecPercentage}%`,
           );
           worker?.postMessage({ type: "config", ...v });
           if (canvasRef.current) {
@@ -449,16 +451,21 @@ export default function DesktopLive() {
             inputOnRef.current
           ) {
             setInputOn(false);
-            log(`控制权被 ${name || "其他用户"} 接管，输入已停止`);
+            log(`Control taken over by ${name || "other user"}; input paused`);
           }
           break;
         }
         case "controlResult":
           if (v.ok === false) {
             const why =
-              v.reason === "cooldown" ? "接管过于频繁，稍候再试" : String(v.reason);
+              v.reason === "cooldown"
+                ? "too frequent, retry shortly"
+                : v.reason === "capability"
+                  ? "read-only session (viewer role lacks control permission)"
+                  : String(v.reason);
+            if (v.reason === "capability") setViewOnly(true);
             setInputOn(false);
-            log(`接管控制失败：${why}`);
+            log(`Control takeover rejected: ${why}`);
           }
           break;
         case "hostOffline":
@@ -570,7 +577,7 @@ export default function DesktopLive() {
             }
             break;
           case "decoderError":
-            log(`解码器错误: ${m.error}（已请求 IDR）`);
+            log(`Decoder error: ${m.error} (IDR requested)`);
             break;
           default:
             break;
@@ -717,6 +724,12 @@ export default function DesktopLive() {
         { method: "POST", body: "{}" },
       );
       // lease.granted 仅是创建时刻的被动授予提示；实时归属以 controlState 为准
+      const isViewOnly = Boolean(resp.viewOnly);
+      setViewOnly(isViewOnly);
+      if (isViewOnly) {
+        setInputOn(false);
+        log("Session opened in view-only mode (viewer role — operator+ required to control)");
+      }
       selfSessionRef.current = resp.sessionId;
       setSelfSessionId(resp.sessionId);
       const wanted = new URLSearchParams(location.search).get("transport");
@@ -761,7 +774,7 @@ export default function DesktopLive() {
             // 缺省回落裸 IP）；实际连接串（IP）进 title 悬浮提示。
             setRelayReal(base);
             if (c.relayId === "rl-0") {
-              setRelayHost("主站内嵌");
+              setRelayHost("Embedded relay");
               setRelayRegion("");
             } else {
               setRelayHost(c.displayHost || c.host);
@@ -877,8 +890,8 @@ export default function DesktopLive() {
   const controlSelf = control !== null && selfSessionId !== "" && control.holder === selfSessionId;
   const controlOther =
     control !== null && control.holder !== "" && control.holder !== selfSessionId;
-  const controlDisplay = describeControlState(control, selfSessionId, inputOn);
-  const inputAllowed = inputOn && controlSelf;
+  const controlDisplay = describeControlState(control, selfSessionId, inputOn, viewOnly);
+  const inputAllowed = !viewOnly && inputOn && controlSelf;
   const sendMouse = (kind: string, extra: Record<string, unknown>) => {
     if (!inputAllowed) return;
     sendCtrlRef.current?.({ type: "input", event: "mouse", kind, ...extra });
@@ -953,7 +966,7 @@ export default function DesktopLive() {
   const startPaste = () => {
     const clip = navigator.clipboard;
     if (!clip?.readText) {
-      setClipNotice("浏览器不支持剪贴板读取——用工具栏“粘贴”手动输入");
+      setClipNotice("Clipboard read unavailable — use toolbar Paste dialog");
       setPasteOpen(true);
       return;
     }
@@ -963,7 +976,7 @@ export default function DesktopLive() {
         sendPasteText(text);
       })
       .catch(() => {
-        setClipNotice("读取本地剪贴板被拒绝——用工具栏“粘贴”手动输入");
+        setClipNotice("Clipboard read denied — use toolbar Paste dialog");
         setPasteOpen(true);
       });
   };
@@ -984,7 +997,7 @@ export default function DesktopLive() {
     window.setTimeout(() => {
       if (pendingPasteRef.current === seq) {
         pendingPasteRef.current = null;
-        setClipNotice("粘贴未获远端确认（3 秒超时）");
+        setClipNotice("Paste timed out waiting for remote ack (3s)");
       }
     }, 3000);
   };
@@ -993,13 +1006,14 @@ export default function DesktopLive() {
   const copyRemote = () => {
     navigator.clipboard
       ?.writeText(remoteClipRef.current)
-      .then(() => setClipNotice("已复制到本地剪贴板"))
-      .catch(() => setClipNotice("复制被浏览器拒绝"));
+      .then(() => setClipNotice("Copied to local clipboard"))
+      .catch(() => setClipNotice("Clipboard copy denied by browser"));
   };
 
-  // 控制权按钮：自己持约=开始/停止控制（本地开关）；他人持约或空闲=接管
-  // （takeControl——他人活约时为抢占，服务器 3s 防抖）。
+  // 控制权按钮：viewer 只读会话锁定禁用；自己持约=开始/停止控制（本地开关）；
+  // 他人持约或空闲=接管（takeControl——他人活约时为抢占，服务器 3s 防抖）。
   const onControlClick = () => {
+    if (viewOnly) return;
     if (controlSelf && inputOn) {
       setInputOn(false);
       sendCtrlRef.current?.({ type: "releaseControl" });
@@ -1008,13 +1022,15 @@ export default function DesktopLive() {
     setInputOn(true);
     if (!controlSelf) sendCtrlRef.current?.({ type: "takeControl" });
   };
-  const controlLabel = controlSelf
-    ? inputOn
-      ? "停止控制"
-      : "开始控制"
-    : controlOther
-      ? `接管控制（当前：${control?.name || "其他用户"}）`
-      : "接管控制";
+  const controlLabel = viewOnly
+    ? "View-only"
+    : controlSelf
+      ? inputOn
+        ? "Release Control"
+        : "Resume Control"
+      : controlOther
+        ? `Take Control (${control?.name || "other"})`
+        : "Take Control";
 
   const onMouseMove = (e: ReactMouseEvent<HTMLCanvasElement>) => {
     if (!inputAllowed) return;
@@ -1036,54 +1052,54 @@ export default function DesktopLive() {
   return (
     <div className="dt-root" ref={rootRef}>
       <header className="dt-topbar">
-        <Link className="dt-back" to={`/nodes/${nodeId}`} title="返回节点详情">
+        <Link className="dt-back" to={`/nodes/${nodeId}`} title="Back to node workspace">
           ←
         </Link>
-        <span className="dt-title">桌面 · {nodeName ?? nodeId.slice(0, 8)}</span>
+        <span className="dt-title">Desktop · {nodeName ?? nodeId.slice(0, 8)}</span>
         <div className="dt-chips">
           <span
             className={`dt-chip ${transport === "wt" ? "ok" : transport === "ws" ? "warn" : ""}`}
           >
             {transport === "-"
-              ? "连接中"
+              ? "Connecting"
               : transport === "wt"
                 ? "WebTransport"
-                : "WS 兜底"}
+                : "WS Fallback"}
           </span>
-          {phase === "live" && <span className="dt-chip ok">● 在线</span>}
+          {phase === "live" && <span className="dt-chip ok">● Live</span>}
           {phase === "hostOffline" && (
-            <span className="dt-chip bad">○ 主机离线</span>
+            <span className="dt-chip bad">○ Host Offline</span>
           )}
           <span
-            className={`dt-chip${controlDisplay.tone ? ` ${controlDisplay.tone}` : ""}`}
+            className={`dt-chip${controlDisplay.tone === "ok" ? " cyan" : controlDisplay.tone ? ` ${controlDisplay.tone}` : ""}`}
             title={controlDisplay.detail}
           >
             {controlDisplay.label}
           </span>
           <span
             className="dt-chip dt-chip-num"
-            title="控制环往返（心跳测得，窗口最低基线——突发排队不抬高显示）"
+            title="Control round-trip latency (minimum window baseline)"
           >
             rtt {rttMs === null ? "–" : `${Math.round(rttMs)}ms`}
           </span>
           {phase === "live" && (
             <>
-              <span className="dt-chip dt-chip-num" title="解码帧率（滑动时间差分）">
+              <span className="dt-chip dt-chip-num" title="Decoded frame rate">
                 {rates.fps} fps
               </span>
-              <span className="dt-chip dt-chip-num" title="实时码率（滑动时间差分）">
+              <span className="dt-chip dt-chip-num" title="Real-time bitrate">
                 {formatMbps(rates.mbps)}
               </span>
-              <span className="dt-chip dt-chip-num" title="实时收包速率（滑动时间差分）">
+              <span className="dt-chip dt-chip-num" title="Packet arrival rate">
                 {formatPktRate(rates.pktRate)}
               </span>
             </>
           )}
           <span
             className="dt-chip dt-chip-num"
-            title="采集→渲染端到端（已按心跳估出的双端时钟偏差校正）"
+            title="Estimated capture-to-render latency (clock-offset adjusted)"
           >
-            e2e≈{e2eMs === null ? "–" : `${e2eMs}ms`}
+            e2e ≈{e2eMs === null ? "–" : `${e2eMs}ms`}
           </span>
           {codecInfo && (
             <span className="dt-chip" title={codecInfo}>
@@ -1093,60 +1109,72 @@ export default function DesktopLive() {
         </div>
         <div className="dt-actions">
           <button
+            type="button"
             className={`btn${inputAllowed ? " dt-btn-on" : ""}`}
+            disabled={viewOnly}
             title={
-              controlSelf
-                ? inputOn
-                  ? "停止注入并释放控制权"
-                  : "开始注入鼠标输入（已持有控制权）"
-                : "接管控制权（他人持有时为抢占，3 秒防抖）"
+              viewOnly
+                ? "Read-only session — operator or owner role required in this cluster"
+                : controlSelf
+                  ? inputOn
+                    ? "Stop input injection and release control"
+                    : "Resume input injection"
+                  : "Take control lease (3s cooldown when preempting)"
             }
             onClick={onControlClick}
           >
             {controlLabel}
           </button>
           <button
+            type="button"
             className="btn"
-            disabled={!inputAllowed}
+            disabled={viewOnly || !inputAllowed}
             onClick={() => setPasteOpen(true)}
             title={
-              inputAllowed
-                ? "粘贴文本到远程剪贴板（中文/IME 输入的正规路径）"
-                : "需先接管控制"
+              viewOnly
+                ? "Read-only session (viewer role)"
+                : inputAllowed
+                  ? "Send text to remote clipboard (recommended for IME / CJK)"
+                  : "Take control first"
             }
           >
-            粘贴
+            Paste
           </button>
           <button
+            type="button"
             className="btn"
             disabled={remoteClipLen === 0}
             onClick={copyRemote}
-            title="把远端剪贴板文本复制到本地"
+            title="Copy remote clipboard text locally"
           >
-            复制
+            Copy
           </button>
           <button
+            type="button"
             className="btn"
-            disabled={!inputAllowed || sasBusy}
+            disabled={viewOnly || !inputAllowed || sasBusy}
             onClick={() => void sendSas()}
             title={
-              inputAllowed
-                ? "发送 Ctrl+Alt+Del（唤出登录/锁屏/任务管理器菜单；需要控制权）"
-                : "需先接管控制"
+              viewOnly
+                ? "Read-only session (viewer role)"
+                : inputAllowed
+                  ? "Send Ctrl+Alt+Del (secure attention sequence)"
+                  : "Take control first"
             }
           >
-            {sasBusy ? "发送中…" : "Ctrl+Alt+Del"}
+            {sasBusy ? "Sending…" : "Ctrl+Alt+Del"}
           </button>
           {sasMsg && <span className="dt-chip dt-chip-num">{sasMsg}</span>}
           <button
-            className="btn"
+            type="button"
+            className={`btn${statsOpen ? " dt-btn-violet" : ""}`}
             onClick={() => setStatsOpen((v) => !v)}
-            title="统计面板"
+            title="Toggle telemetry drawer"
           >
-            统计
+            Stats
           </button>
-          <button className="btn" onClick={toggleFullscreen} title="全屏（F）">
-            {isFs ? "退出全屏" : "全屏"}
+          <button type="button" className="btn" onClick={toggleFullscreen} title="Fullscreen (F)">
+            {isFs ? "Exit Fullscreen" : "Fullscreen"}
           </button>
         </div>
       </header>
@@ -1170,55 +1198,56 @@ export default function DesktopLive() {
           {phase === "connecting" && (
             <div className="dt-overlay">
               <div className="dt-spin" />
-              <div>正在建立会话…</div>
+              <div>Establishing RTV session…</div>
             </div>
           )}
           {phase === "waiting" && (
             <div className="dt-overlay dim">
               <div className="dt-spin" />
-              <div>已连接，等待主机画面…</div>
+              <div>Connected — waiting for host video frame…</div>
             </div>
           )}
           {phase === "hostOffline" && (
             <div className="dt-overlay dim">
               <div className="dt-pulse" />
-              <div>主机离线，等待重连…</div>
+              <div>Host offline — waiting for reconnect…</div>
             </div>
           )}
           {phase === "fatal" && (
             <div className="dt-overlay">
               <div className="dt-err">{fatalMsg}</div>
-              <button className="btn" onClick={retryNow}>
-                重新连接
+              <button type="button" className="btn" onClick={retryNow}>
+                Reconnect
               </button>
             </div>
           )}
           {pasteOpen && (
             <div className="dt-overlay">
               <div className="dt-pastebox">
-                <div>粘贴/输入文本发送到远端剪贴板（中文请在此输入）</div>
+                <div>Send text to remote clipboard (recommended for IME / CJK input)</div>
                 <textarea
                   value={pasteText}
                   onChange={(e) => setPasteText(e.target.value)}
                   rows={6}
                   autoFocus
-                  placeholder="在此粘贴或输入…"
+                  placeholder="Paste or type text here…"
                 />
                 <div className="dt-pastebox-actions">
-                  <button className="btn" onClick={() => setPasteOpen(false)}>
-                    取消
+                  <button type="button" className="secondary small" onClick={() => setPasteOpen(false)}>
+                    Cancel
                   </button>
                   <button
-                    className="btn"
+                    type="button"
+                    className="small"
                     disabled={!inputAllowed || !pasteText}
-                    title={inputAllowed ? undefined : "需先接管控制"}
+                    title={inputAllowed ? undefined : "Take control first"}
                     onClick={() => {
                       sendPasteText(pasteText);
                       setPasteOpen(false);
                       setPasteText("");
                     }}
                   >
-                    发送并粘贴
+                    Send &amp; Paste
                   </button>
                 </div>
               </div>
@@ -1228,63 +1257,63 @@ export default function DesktopLive() {
 
         <aside className={`dt-stats${statsOpen ? " open" : ""}`}>
           <div className="dt-stats-inner">
-            <div className="dt-stats-title">实时统计</div>
+            <div className="dt-stats-title">Live Telemetry</div>
             <div className="dt-m">
-              <div className="k">节点</div>
+              <div className="k">Relay node</div>
               <div className="v" title={relayReal ?? undefined}>
                 {relayHost ?? "–"}
               </div>
             </div>
             <div className="dt-m">
-              <div className="k">区域</div>
+              <div className="k">Region</div>
               <div className="v">{regionLabel(relayRegion)}</div>
             </div>
             <div className="dt-m">
-              <div className="k">控制权状态</div>
+              <div className="k">Control lease</div>
               <div className="v" title={controlDisplay.detail}>
-                {controlDisplay.label.replace(/^控制：/, "")}
+                {controlDisplay.label.replace(/^Control:\s*/, "")}
               </div>
             </div>
             <div className="dt-mgrid">
               <div className="dt-m">
-                <div className="k">码率</div>
+                <div className="k">Bitrate</div>
                 <div className="v">{formatMbps(rates.mbps)}</div>
               </div>
               <div className="dt-m">
-                <div className="k">收包</div>
+                <div className="k">Packet rate</div>
                 <div className="v">{formatPktRate(rates.pktRate)}</div>
               </div>
               <div className="dt-m">
-                <div className="k">解码帧率</div>
+                <div className="k">Decoded FPS</div>
                 <div className="v">{rates.fps} fps</div>
               </div>
               <div className="dt-m">
-                <div className="k">解码队列</div>
+                <div className="k">Decode queue</div>
                 <div className="v">{hud?.decodeQueue ?? 0}</div>
               </div>
               <div className="dt-m">
-                <div className="k">FEC 恢复 / 失败</div>
+                <div className="k">FEC rec / fail</div>
                 <div className="v">
                   {hud?.fecRecovered ?? 0} / {hud?.fecFailed ?? 0}
                 </div>
               </div>
               <div className="dt-m">
-                <div className="k">完整帧</div>
+                <div className="k">Complete frames</div>
                 <div className="v">{hud?.framesComplete ?? 0}</div>
               </div>
               <div className="dt-m">
-                <div className="k">丢帧上报</div>
+                <div className="k">Loss reported</div>
                 <div className="v">{hud?.lossSent ?? 0}</div>
               </div>
               <div className="dt-m">
-                <div className="k">到帧间隔 p95</div>
+                <div className="k">Arrival p95</div>
                 <div className="v">{hud?.arrivalGapP95Ms ?? 0} ms</div>
               </div>
             </div>
-            <div className="dt-stats-title">事件</div>
+            <div className="dt-stats-title">Session Events</div>
             <div className="dt-log">
               {logLines.length === 0 ? (
-                <div style={{ opacity: 0.5 }}>（暂无）</div>
+                <div style={{ opacity: 0.5 }}>(none)</div>
               ) : (
                 logLines.map((l, i) => <div key={i}>{l}</div>)
               )}
@@ -1297,20 +1326,25 @@ export default function DesktopLive() {
         <div className="dt-clipnote">
           <span>{clipNotice}</span>
           {remoteClipLen > 0 && (
-            <button className="btn" onClick={copyRemote}>
-              复制到本地
+            <button type="button" className="small" onClick={copyRemote}>
+              Copy locally
             </button>
           )}
-          <button className="btn" onClick={() => setClipNotice(null)}>
+          <button type="button" className="ghost small" onClick={() => setClipNotice(null)}>
             ×
           </button>
         </div>
       )}
-      {inputOn && (
+      {(inputOn || (viewOnly && phase === "live")) && (
         <footer className="dt-hint">
-          {inputAllowed
-            ? "键鼠控制已开启：十字准星即指针位置（本地渲染）；Ctrl+V 粘贴本地剪贴板"
-            : "正在接管控制权…（他人持有时为抢占）"}
+          <span>
+            {viewOnly
+              ? "Read-only viewer session · Keyboard & mouse control requires operator or owner role in this cluster"
+              : inputAllowed
+                ? "Keyboard & mouse control active · Local zero-latency crosshair · Ctrl+V syncs clipboard"
+                : "Acquiring control lease…"}
+          </span>
+          {codecInfo && <span className="mono">{codecInfo}</span>}
         </footer>
       )}
     </div>

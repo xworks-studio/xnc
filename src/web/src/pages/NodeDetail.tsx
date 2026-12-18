@@ -1,5 +1,4 @@
 import {
-  Fragment,
   useCallback,
   useEffect,
   useRef,
@@ -10,6 +9,7 @@ import {
 import { Link, useParams } from "react-router-dom";
 import { api, APIError } from "../api";
 import StatusBadge from "../components/StatusBadge";
+import TerminalPanel from "../components/TerminalPanel";
 import {
   basenameOfPath,
   formatBytes,
@@ -23,6 +23,8 @@ import type { ClusterDTO, NodeDTO, SessionStartResponse } from "../types";
 const FILE_CHUNK_SIZE = 64 * 1024;
 const FILE_MAX_BYTES = 256 * 1024 * 1024;
 const WS_HIGH_WATER = 4 * 1024 * 1024;
+
+type WorkspaceTab = "overview" | "terminal" | "exec" | "files";
 
 interface ExecOutputChunk {
   stream: "stdout" | "stderr";
@@ -53,13 +55,9 @@ interface FileErrorPayload {
 }
 
 /**
- * 节点详情与快捷工作台：
- * - 零意外 RBAC：拉取 /api/clusters 判定当前用户在该集群的角色；
- *   非 owner 隐藏 Disable/Enable；viewer 禁用 Terminal / Live Desktop /
- *   Quick Exec / Quick File 并给出明确提示。
- * - Quick Exec：经 POST /api/nodes/{id}/exec + WS 二进制流（0x01 stdout /
- *   0x02 stderr）+ EXEC_RESULT 终态徽章实时回显输出。
- * - Quick File Transfer：浏览器端 SHA-256 + 64KiB 分块上传与流式下载落盘。
+ * 集成节点工作台（Phase 2 架构重构）：
+ * 顶部固定节点上下文头 + 4 个工作区 Tab（Overview / Terminal / Quick Exec / Files），
+ * 在同一节点内无缝切换终端、命令执行与文件传输，不再因路由跳转打断上下文。
  */
 export default function NodeDetail() {
   const { id } = useParams<{ id: string }>();
@@ -68,7 +66,8 @@ export default function NodeDetail() {
   const [error, setError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [showRdp, setShowRdp] = useState(false);
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>("overview");
+  const [rdpCopied, setRdpCopied] = useState(false);
 
   // Quick Exec 状态
   const [execShell, setExecShell] = useState("auto");
@@ -83,6 +82,7 @@ export default function NodeDetail() {
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [uploadPath, setUploadPath] = useState("");
   const [uploadBusy, setUploadBusy] = useState(false);
+  const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [uploadStatus, setUploadStatus] = useState<string | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const uploadWsRef = useRef<WebSocket | null>(null);
@@ -108,7 +108,6 @@ export default function NodeDetail() {
     return () => window.clearTimeout(init);
   }, [load]);
 
-  // 拉取集群角色列表用于零意外 RBAC 门控（失败时保持 null，不阻断页面主体）。
   useEffect(() => {
     let alive = true;
     api<ClusterDTO[]>("/api/clusters")
@@ -123,7 +122,6 @@ export default function NodeDetail() {
     };
   }, []);
 
-  // 组件卸载时关闭残留会话 WS。
   useEffect(() => {
     return () => {
       execWsRef.current?.close();
@@ -209,7 +207,6 @@ export default function NodeDetail() {
           }
           if (frame.type === "EXEC_RESULT") {
             settled = true;
-            // 冲刷流式 UTF-8 解码器尾部残留字节。
             appendChunk("stdout", decOut.decode());
             appendChunk("stderr", decErr.decode());
             const p = (frame.payload ?? {}) as unknown as ExecResultPayload;
@@ -236,9 +233,7 @@ export default function NodeDetail() {
       };
 
       ws.onerror = () => {
-        if (!settled) {
-          setExecError("WebSocket connection error");
-        }
+        if (!settled) setExecError("WebSocket connection error");
       };
 
       ws.onclose = () => {
@@ -252,9 +247,9 @@ export default function NodeDetail() {
     } catch (err) {
       setExecRunning(false);
       if (err instanceof APIError && err.code === "FORBIDDEN") {
-        setExecError("permission denied — operator role required");
+        setExecError("Permission denied — operator role required");
       } else if (err instanceof APIError && err.code === "NODE_OFFLINE") {
-        setExecError("node offline");
+        setExecError("Node offline");
       } else {
         setExecError(err instanceof Error ? err.message : "exec failed");
       }
@@ -271,6 +266,7 @@ export default function NodeDetail() {
 
     uploadWsRef.current?.close();
     setUploadBusy(true);
+    setUploadPct(0);
     setUploadError(null);
     setUploadStatus("Hashing file…");
 
@@ -298,7 +294,6 @@ export default function NodeDetail() {
           let sent = 0;
           while (sent < view.byteLength) {
             if (ws.readyState !== WebSocket.OPEN) return;
-            // 背压节流：避免大文件一次性塞满浏览器发送缓冲区。
             while (ws.bufferedAmount > WS_HIGH_WATER) {
               if (ws.readyState !== WebSocket.OPEN) return;
               await new Promise((r) => window.setTimeout(r, 20));
@@ -307,7 +302,10 @@ export default function NodeDetail() {
             ws.send(view.subarray(sent, end));
             sent = end;
             const pct = Math.round((sent / view.byteLength) * 100);
-            setUploadStatus(`Uploading… ${pct}% (${formatBytes(sent)} / ${formatBytes(view.byteLength)})`);
+            setUploadPct(pct);
+            setUploadStatus(
+              `Uploading… ${pct}% (${formatBytes(sent)} / ${formatBytes(view.byteLength)})`,
+            );
           }
           if (ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({ type: "FILE_EOF" }));
@@ -330,8 +328,10 @@ export default function NodeDetail() {
           if (p.ok === false) {
             setUploadError("Upload verification failed (checksum mismatch)");
             setUploadStatus(null);
+            setUploadPct(null);
           } else {
             const shortSha = (p.sha256 ?? sha256).slice(0, 12);
+            setUploadPct(100);
             setUploadStatus(
               `Uploaded ${formatBytes(p.bytes ?? buf.byteLength)} (sha256 ${shortSha}…)`,
             );
@@ -344,6 +344,7 @@ export default function NodeDetail() {
           const msg = p.message ? `${p.code ?? "ERROR"}: ${p.message}` : (p.code ?? "upload failed");
           setUploadError(msg);
           setUploadStatus(null);
+          setUploadPct(null);
           setUploadBusy(false);
           ws.close();
         }
@@ -367,6 +368,7 @@ export default function NodeDetail() {
     } catch (err) {
       setUploadBusy(false);
       setUploadStatus(null);
+      setUploadPct(null);
       setUploadError(err instanceof Error ? err.message : "upload failed");
     }
   }
@@ -429,9 +431,7 @@ export default function NodeDetail() {
               a.remove();
               window.setTimeout(() => URL.revokeObjectURL(url), 1000);
               const shortSha = p.sha256 ? ` · sha256 ${p.sha256.slice(0, 12)}…` : "";
-              setDownloadStatus(
-                `Downloaded ${formatBytes(p.bytes ?? received)}${shortSha}`,
-              );
+              setDownloadStatus(`Downloaded ${formatBytes(p.bytes ?? received)}${shortSha}`);
             }
             setDownloadBusy(false);
             ws.close();
@@ -485,7 +485,7 @@ export default function NodeDetail() {
 
   if (error && !node) {
     return (
-      <div>
+      <div className="page-stack">
         <h1>Node</h1>
         <div className="form-error" role="alert">
           {error}
@@ -495,7 +495,6 @@ export default function NodeDetail() {
   }
   if (!node) return <div className="loading">Loading…</div>;
 
-  // 角色判定（best-effort：/api/clusters 尚未就绪或失败时默认保守展示）
   const clusterRole = clusters?.find((c) => c.name === node.cluster)?.role;
   const isOwner = clusterRole === "owner";
   const isViewer = clusterRole === "viewer";
@@ -504,294 +503,386 @@ export default function NodeDetail() {
   const pathPlaceholder =
     node.platform === "linux" ? "/tmp/example.txt" : "C:\\Temp\\example.txt";
 
-  const rows: Array<[string, ReactNode]> = [
-    ["Name", node.name],
+  const specs: Array<[string, ReactNode]> = [
+    ["Hostname", <span key="h" className="mono">{node.hostname}</span>],
     ["Cluster", node.cluster],
-    ...(clusterRole ? [["Your role", <span key="r" className="role-chip">{clusterRole}</span>] as [string, ReactNode]] : []),
-    ["Status", <StatusBadge key="s" status={node.status} />],
-    ["Hostname", node.hostname],
     ["Platform", node.platform === "linux" ? "Linux" : "Windows"],
-    ["OS", node.os_version],
-    ["Agent", node.agent_version],
-    ["Shell", node.shell_type],
-    ["Last seen", node.last_seen_at ? formatRelativeTime(node.last_seen_at) : "never"],
-    ["ID", <span key="id" className="mono">{node.id}</span>],
+    ["OS Version", node.os_version || "—"],
+    ["Agent Version", <span key="a" className="mono">{node.agent_version}</span>],
+    ["Default Shell", <span key="sh" className="mono">{node.shell_type}</span>],
+    ["Last Seen", node.last_seen_at ? formatRelativeTime(node.last_seen_at) : "never"],
+    ["Node ID", <span key="id" className="mono">{node.id}</span>],
   ];
+
+  async function copyRdpCmd() {
+    if (!node) return;
+    try {
+      await navigator.clipboard.writeText(`xnc rdp ${node.name}`);
+      setRdpCopied(true);
+      window.setTimeout(() => setRdpCopied(false), 1800);
+    } catch {
+      /* clipboard permission denied */
+    }
+  }
 
   return (
     <div className="page-stack">
-      <h1>{node.name}</h1>
+      {/* Integrated Node Workspace Header + Tabs */}
+      <div className="workspace-header">
+        <div className="page-head">
+          <div className="page-head-left">
+            <Link to="/nodes" className="dim">
+              ← Nodes /
+            </Link>
+            <h1>{node.name}</h1>
+            <StatusBadge status={node.status} />
+            {clusterRole && <span className="role-chip">{clusterRole}</span>}
+          </div>
 
-      <div className="btn-row" style={{ marginBottom: 0 }}>
-        {canOperate ? (
-          <Link className="btn" to={`/terminal/${node.id}`}>
-            Terminal
-          </Link>
-        ) : (
+          <div className="btn-row">
+            {canOperate && (
+              <Link className="btn secondary small" to={`/terminal/${node.id}`}>
+                Pop-out Terminal ↗
+              </Link>
+            )}
+            {node.platform !== "linux" && (
+              <Link
+                className="btn small"
+                to={`/desktop/${node.id}`}
+                title={isViewer ? "Watch screen in view-only mode (viewer role)" : undefined}
+              >
+                {isViewer ? "Live Desktop (view-only)" : "Live Desktop ↗"}
+              </Link>
+            )}
+            {isOwner &&
+              (node.status !== "disabled" ? (
+                <button
+                  type="button"
+                  className="danger small"
+                  disabled={busy}
+                  onClick={() => void toggleDisabled(false)}
+                >
+                  Disable
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="small"
+                  disabled={busy}
+                  onClick={() => void toggleDisabled(true)}
+                >
+                  Enable
+                </button>
+              ))}
+          </div>
+        </div>
+
+        <div className="workspace-tabs" role="tablist">
           <button
             type="button"
-            disabled
-            title="Viewer role cannot open interactive sessions (operator role required)"
+            role="tab"
+            aria-selected={activeTab === "overview"}
+            className={`workspace-tab${activeTab === "overview" ? " active" : ""}`}
+            onClick={() => setActiveTab("overview")}
+          >
+            Overview
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "terminal"}
+            className={`workspace-tab${activeTab === "terminal" ? " active" : ""}`}
+            disabled={!canOperate}
+            title={!canOperate ? "Operator role required" : undefined}
+            onClick={() => setActiveTab("terminal")}
           >
             Terminal
           </button>
-        )}
-
-        {node.platform !== "linux" && (
-          <>
-            <Link
-              className="btn"
-              to={`/desktop/${node.id}`}
-              title={isViewer ? "Watch screen in view-only mode (viewer role)" : undefined}
-            >
-              {isViewer ? "Live Desktop (view-only)" : "Live Desktop"}
-            </Link>
-            <button type="button" className="secondary" onClick={() => setShowRdp((v) => !v)}>
-              {showRdp ? "Hide Windows RDP" : "Windows RDP"}
-            </button>
-          </>
-        )}
-
-        {isOwner &&
-          (node.status !== "disabled" ? (
-            <button
-              type="button"
-              className="danger"
-              disabled={busy}
-              onClick={() => void toggleDisabled(false)}
-            >
-              Disable
-            </button>
-          ) : (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void toggleDisabled(true)}
-            >
-              Enable
-            </button>
-          ))}
-
-        {actionError && (
-          <span className="form-error" role="alert">
-            {actionError}
-          </span>
-        )}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "exec"}
+            className={`workspace-tab${activeTab === "exec" ? " active" : ""}`}
+            onClick={() => setActiveTab("exec")}
+          >
+            Quick Exec
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "files"}
+            className={`workspace-tab${activeTab === "files" ? " active" : ""}`}
+            onClick={() => setActiveTab("files")}
+          >
+            Quick Files
+          </button>
+        </div>
       </div>
+
+      {actionError && (
+        <div className="form-error" role="alert">
+          {actionError}
+        </div>
+      )}
 
       {isViewer && (
         <div className="rbac-hint" role="note">
-          Read-only access (<strong>viewer</strong> role in {node.cluster}) — you can watch
-          Live Desktop in view-only mode; operator role or higher is required for Terminal,
-          Quick Exec, or File Transfer.
+          Read-only access (<strong>viewer</strong> role in {node.cluster}) — you can watch Live
+          Desktop in view-only mode; operator role or higher is required for Terminal, Quick Exec,
+          or File Transfer.
         </div>
       )}
 
-      {showRdp && (
-        <div className="rdp-hint">
-          <div className="dim">
-            Native Windows Remote Desktop session (mstsc) over an xnc tunnel — a full
-            Windows login. To view or control the screen right in the browser, use
-            Live Desktop instead.
-          </div>
-          <div className="dim">Connect from a machine with the xnc CLI installed:</div>
-          <code className="cmd">xnc rdp {node.name}</code>
-        </div>
-      )}
-
-      <div className="card">
-        <dl className="detail-grid">
-          {rows.map(([label, value]) => (
-            <Fragment key={label}>
-              <dt>{label}</dt>
-              <dd>{value}</dd>
-            </Fragment>
-          ))}
-        </dl>
-      </div>
-
-      {/* Quick Exec 工作台卡片 */}
-      <section className="card">
-        <div className="download-card-head" style={{ marginBottom: 10 }}>
-          <h2>Quick Exec</h2>
-          {execResult && (
-            <span className="row-actions">
-              <span
-                className={`badge ${
-                  execResult.exitCode === 0 && !execResult.timedOut && !execResult.code
-                    ? "badge-online"
-                    : "badge-disabled"
-                }`}
-              >
-                {execResult.timedOut
-                  ? "timed out"
-                  : execResult.code
-                    ? execResult.code
-                    : execResult.exitCode !== null
-                      ? `exit ${execResult.exitCode}`
-                      : "terminated"}
-              </span>
-              {typeof execResult.durationMs === "number" && (
-                <span className="mono dim">{execResult.durationMs}ms</span>
-              )}
-              {execResult.truncated && <span className="tag">truncated</span>}
-            </span>
-          )}
-        </div>
-        <form className="form-inline" onSubmit={(e) => void onRunExec(e)}>
-          <label style={{ flex: "0 0 130px", minWidth: 120 }}>
-            Shell
-            <select
-              value={execShell}
-              disabled={isViewer || execRunning}
-              onChange={(e) => setExecShell(e.target.value)}
-            >
-              {shellOptions.map((s) => (
-                <option key={s} value={s}>
-                  {s}
-                </option>
+      {/* TAB 1: Overview */}
+      {activeTab === "overview" && (
+        <div className="split-2">
+          <section className="card">
+            <h2>Machine identity &amp; runtime</h2>
+            <dl className="spec-grid">
+              {specs.map(([label, value]) => (
+                <div key={label} className="spec-cell">
+                  <dt>{label}</dt>
+                  <dd>{value}</dd>
+                </div>
               ))}
-            </select>
-          </label>
-          <label style={{ flex: "1 1 280px" }}>
-            Command
-            <input
-              type="text"
-              className="mono"
-              value={execCommand}
-              disabled={isViewer || execRunning}
-              onChange={(e) => setExecCommand(e.target.value)}
-              placeholder={
-                node.platform === "linux"
-                  ? "e.g. uname -a && df -h"
-                  : "e.g. hostname; Get-Date"
-              }
-              autoComplete="off"
-            />
-          </label>
-          {execRunning ? (
-            <button type="button" className="danger" onClick={stopExec}>
-              Stop
-            </button>
+            </dl>
+          </section>
+
+          {node.platform !== "linux" ? (
+            <section className="card rdp-hint">
+              <div className="download-card-head">
+                <h2>Windows RDP Tunnel</h2>
+                <span className="tag tag-info">mstsc · relay</span>
+              </div>
+              <div className="dim">
+                Native Windows Remote Desktop session over an encrypted xnc tunnel. For zero-install
+                browser access, launch Live Desktop above.
+              </div>
+              <code className="cmd">$ xnc rdp {node.name}</code>
+              <div className="row-actions">
+                <button type="button" className="secondary small" onClick={() => void copyRdpCmd()}>
+                  {rdpCopied ? "Copied" : "Copy command"}
+                </button>
+              </div>
+            </section>
           ) : (
-            <button
-              type="submit"
-              disabled={isViewer || !execCommand.trim()}
-              title={isViewer ? "Operator role required" : undefined}
-            >
-              Run
-            </button>
+            <section className="card rdp-hint">
+              <div className="download-card-head">
+                <h2>Linux SSH Tunnel</h2>
+                <span className="tag tag-info">ssh · relay</span>
+              </div>
+              <div className="dim">
+                Exec, interactive PTY shell, file transfer, and SSH port-22 tunnels route over
+                xnc-relay. Remote desktop is Windows-only.
+              </div>
+              <code className="cmd">$ xnc shell {node.name}</code>
+            </section>
           )}
-        </form>
-        {execError && (
-          <div className="form-error" role="alert" style={{ marginTop: 10 }}>
-            {execError}
-          </div>
-        )}
-        {(execChunks.length > 0 || execRunning) && (
-          <pre className="exec-output" aria-live="polite">
-            {execChunks.map((c, idx) => (
-              <span key={idx} className={c.stream === "stderr" ? "exec-stderr" : undefined}>
-                {c.text}
-              </span>
-            ))}
-            {execRunning && execChunks.length === 0 && (
-              <span className="dim">Running…</span>
-            )}
-          </pre>
-        )}
-      </section>
-
-      {/* Quick File Transfer 工作台卡片 */}
-      <section className="card">
-        <h2>Quick File Transfer</h2>
-        <div className="file-transfer-grid">
-          <form className="file-transfer-pane" onSubmit={(e) => void onUpload(e)}>
-            <div className="pane-title">Upload to node</div>
-            <label>
-              Local file
-              <input
-                type="file"
-                disabled={isViewer || uploadBusy}
-                onChange={(e) => {
-                  setUploadFile(e.target.files?.[0] ?? null);
-                  setUploadError(null);
-                  setUploadStatus(null);
-                }}
-              />
-            </label>
-            <label>
-              Remote absolute path
-              <input
-                type="text"
-                className="mono"
-                value={uploadPath}
-                disabled={isViewer || uploadBusy}
-                onChange={(e) => setUploadPath(e.target.value)}
-                placeholder={pathPlaceholder}
-                autoComplete="off"
-              />
-            </label>
-            <div className="row-actions">
-              <button
-                type="submit"
-                disabled={isViewer || uploadBusy || !uploadFile || !uploadPath.trim()}
-                title={isViewer ? "Operator role required" : undefined}
-              >
-                {uploadBusy ? "Uploading…" : "Upload"}
-              </button>
-              {uploadFile && (
-                <span className="dim mono">{formatBytes(uploadFile.size)}</span>
-              )}
-            </div>
-            {uploadStatus && (
-              <div className="notice" role="status">
-                {uploadStatus}
-              </div>
-            )}
-            {uploadError && (
-              <div className="form-error" role="alert">
-                {uploadError}
-              </div>
-            )}
-          </form>
-
-          <form className="file-transfer-pane" onSubmit={(e) => void onDownload(e)}>
-            <div className="pane-title">Download from node</div>
-            <label>
-              Remote absolute path
-              <input
-                type="text"
-                className="mono"
-                value={downloadPath}
-                disabled={isViewer || downloadBusy}
-                onChange={(e) => setDownloadPath(e.target.value)}
-                placeholder={pathPlaceholder}
-                autoComplete="off"
-              />
-            </label>
-            <div className="row-actions">
-              <button
-                type="submit"
-                disabled={isViewer || downloadBusy || !downloadPath.trim()}
-                title={isViewer ? "Operator role required" : undefined}
-              >
-                {downloadBusy ? "Downloading…" : "Download"}
-              </button>
-            </div>
-            {downloadStatus && (
-              <div className="notice" role="status">
-                {downloadStatus}
-              </div>
-            )}
-            {downloadError && (
-              <div className="form-error" role="alert">
-                {downloadError}
-              </div>
-            )}
-          </form>
         </div>
-      </section>
+      )}
+
+      {/* TAB 2: Embedded Terminal */}
+      {activeTab === "terminal" && canOperate && (
+        <TerminalPanel nodeId={node.id} initialNode={node} embedded />
+      )}
+
+      {/* TAB 3: Quick Exec */}
+      {activeTab === "exec" && (
+        <section className="card">
+          <div className="download-card-head" style={{ marginBottom: 14 }}>
+            <h2>Quick Exec</h2>
+            {execResult && (
+              <span className="row-actions">
+                <span
+                  className={`badge ${
+                    execResult.exitCode === 0 && !execResult.timedOut && !execResult.code
+                      ? "badge-online"
+                      : "badge-disabled"
+                  }`}
+                >
+                  {execResult.timedOut
+                    ? "timed out"
+                    : execResult.code
+                      ? execResult.code
+                      : execResult.exitCode !== null
+                        ? `exit ${execResult.exitCode}`
+                        : "terminated"}
+                </span>
+                {typeof execResult.durationMs === "number" && (
+                  <span className="mono muted">{execResult.durationMs}ms</span>
+                )}
+                {execResult.truncated && <span className="tag">truncated</span>}
+              </span>
+            )}
+          </div>
+
+          <form className="form-inline" onSubmit={(e) => void onRunExec(e)}>
+            <label style={{ flex: "0 0 130px", minWidth: 120 }}>
+              Shell
+              <select
+                value={execShell}
+                disabled={isViewer || execRunning}
+                onChange={(e) => setExecShell(e.target.value)}
+              >
+                {shellOptions.map((s) => (
+                  <option key={s} value={s}>
+                    {s}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label style={{ flex: "1 1 280px" }}>
+              Command
+              <input
+                type="text"
+                className="mono"
+                value={execCommand}
+                disabled={isViewer || execRunning}
+                onChange={(e) => setExecCommand(e.target.value)}
+                placeholder={
+                  node.platform === "linux"
+                    ? "e.g. uname -a && df -h"
+                    : "e.g. Get-Service XNC* | Format-Table -AutoSize"
+                }
+                autoComplete="off"
+              />
+            </label>
+            {execRunning ? (
+              <button type="button" className="danger" onClick={stopExec}>
+                Stop
+              </button>
+            ) : (
+              <button
+                type="submit"
+                disabled={isViewer || !execCommand.trim()}
+                title={isViewer ? "Operator role required" : undefined}
+              >
+                Run
+              </button>
+            )}
+          </form>
+
+          {execError && (
+            <div className="form-error" role="alert" style={{ marginTop: 12 }}>
+              {execError}
+            </div>
+          )}
+
+          {(execChunks.length > 0 || execRunning) && (
+            <pre className="exec-output" aria-live="polite">
+              {execChunks.map((c, idx) => (
+                <span key={idx} className={c.stream === "stderr" ? "exec-stderr" : undefined}>
+                  {c.text}
+                </span>
+              ))}
+              {execRunning && execChunks.length === 0 && (
+                <span className="muted">Running…</span>
+              )}
+            </pre>
+          )}
+        </section>
+      )}
+
+      {/* TAB 4: Quick File Transfer */}
+      {activeTab === "files" && (
+        <section className="card">
+          <div className="download-card-head" style={{ marginBottom: 14 }}>
+            <h2>Quick File Transfer</h2>
+            <span className="mono muted">64 KiB chunked WS · SHA-256 verified · max 256 MB</span>
+          </div>
+
+          <div className="file-transfer-grid">
+            <form className="file-transfer-pane" onSubmit={(e) => void onUpload(e)}>
+              <div className="pane-title">Upload to node</div>
+              <label>
+                Local file
+                <input
+                  type="file"
+                  disabled={isViewer || uploadBusy}
+                  onChange={(e) => {
+                    setUploadFile(e.target.files?.[0] ?? null);
+                    setUploadError(null);
+                    setUploadStatus(null);
+                    setUploadPct(null);
+                  }}
+                />
+              </label>
+              <label>
+                Remote absolute path
+                <input
+                  type="text"
+                  className="mono"
+                  value={uploadPath}
+                  disabled={isViewer || uploadBusy}
+                  onChange={(e) => setUploadPath(e.target.value)}
+                  placeholder={pathPlaceholder}
+                  autoComplete="off"
+                />
+              </label>
+              <div className="row-actions">
+                <button
+                  type="submit"
+                  disabled={isViewer || uploadBusy || !uploadFile || !uploadPath.trim()}
+                  title={isViewer ? "Operator role required" : undefined}
+                >
+                  {uploadBusy ? "Uploading…" : "Upload"}
+                </button>
+                {uploadFile && <span className="mono muted">{formatBytes(uploadFile.size)}</span>}
+              </div>
+              {uploadPct !== null && (
+                <div className="progress-track" aria-hidden="true">
+                  <div className="progress-fill" style={{ width: `${uploadPct}%` }} />
+                </div>
+              )}
+              {uploadStatus && (
+                <div className="notice" role="status">
+                  {uploadStatus}
+                </div>
+              )}
+              {uploadError && (
+                <div className="form-error" role="alert">
+                  {uploadError}
+                </div>
+              )}
+            </form>
+
+            <form className="file-transfer-pane" onSubmit={(e) => void onDownload(e)}>
+              <div className="pane-title">Download from node</div>
+              <label>
+                Remote absolute path
+                <input
+                  type="text"
+                  className="mono"
+                  value={downloadPath}
+                  disabled={isViewer || downloadBusy}
+                  onChange={(e) => setDownloadPath(e.target.value)}
+                  placeholder={pathPlaceholder}
+                  autoComplete="off"
+                />
+              </label>
+              <div className="row-actions">
+                <button
+                  type="submit"
+                  disabled={isViewer || downloadBusy || !downloadPath.trim()}
+                  title={isViewer ? "Operator role required" : undefined}
+                >
+                  {downloadBusy ? "Downloading…" : "Download"}
+                </button>
+              </div>
+              {downloadStatus && (
+                <div className="notice" role="status">
+                  {downloadStatus}
+                </div>
+              )}
+              {downloadError && (
+                <div className="form-error" role="alert">
+                  {downloadError}
+                </div>
+              )}
+            </form>
+          </div>
+        </section>
+      )}
     </div>
   );
 }

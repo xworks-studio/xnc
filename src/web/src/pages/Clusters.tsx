@@ -368,17 +368,13 @@ export default function Clusters() {
                             <span className="role-chip">{m.role}</span>
                           )}
                         </td>
-                        {canLeave && (
-                    <button
-                      className="secondary small"
-                      onClick={() => { setLeaveTarget(selected); setDialogError(null); }}
-                    >
-                      Leave
-                    </button>
-                  )}
-                  {isOwner && (
-                          <td>
-                            <button className="secondary small" onClick={() => void onRemoveMember(m)}>
+                        {isOwner && (
+                          <td className="cell-actions">
+                            <button
+                              type="button"
+                              className="ghost small"
+                              onClick={() => void onRemoveMember(m)}
+                            >
                               Remove
                             </button>
                           </td>

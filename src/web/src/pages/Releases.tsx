@@ -206,108 +206,113 @@ export default function Releases() {
         </div>
       )}
 
-      {/* 机群版本分布摘要 */}
-      <section className="card">
-        <div className="download-card-head" style={{ marginBottom: 12 }}>
-          <h2>Fleet version distribution</h2>
-          <span className="dim" style={{ fontSize: 12 }}>
-            {versionSummary.total} total ({versionSummary.winCount} Windows ·{" "}
-            {versionSummary.linuxCount} Linux)
-          </span>
-        </div>
-        {versionSummary.buckets.length === 0 ? (
-          <div className="empty" style={{ padding: 12 }}>
-            No nodes registered.
+      {/* 顶部双栏 Bento：机群版本分布 + 灰度下发 */}
+      <div className="split-2">
+        <section className="card">
+          <div className="download-card-head" style={{ marginBottom: 14 }}>
+            <h2>Fleet version distribution</h2>
+            <span className="tag mono">
+              {versionSummary.total} total ({versionSummary.winCount} Win ·{" "}
+              {versionSummary.linuxCount} Lin)
+            </span>
           </div>
-        ) : (
-          <div className="dist-list">
-            {versionSummary.buckets.map((b) => {
-              const pct =
-                versionSummary.total > 0
-                  ? Math.round((b.total / versionSummary.total) * 100)
-                  : 0;
-              return (
-                <div key={b.version} className="dist-row">
-                  <span className="mono dist-ver">{b.version}</span>
-                  <div className="dist-bar-wrap" aria-hidden="true">
-                    <div className="dist-bar" style={{ width: `${pct}%` }} />
+          {versionSummary.buckets.length === 0 ? (
+            <div className="empty" style={{ padding: 12 }}>
+              No nodes registered.
+            </div>
+          ) : (
+            <div className="dist-list">
+              {versionSummary.buckets.map((b) => {
+                const pct =
+                  versionSummary.total > 0
+                    ? Math.round((b.total / versionSummary.total) * 100)
+                    : 0;
+                return (
+                  <div key={b.version} className="dist-row">
+                    <div className="dist-row-head">
+                      <span className="mono">{b.version}</span>
+                      <span className="mono muted">
+                        {b.total} ({b.online} online · {pct}%)
+                      </span>
+                    </div>
+                    <div className="dist-bar-wrap" aria-hidden="true">
+                      <div className="dist-bar" style={{ width: `${pct}%` }} />
+                    </div>
                   </div>
-                  <span className="mono dim dist-count">
-                    {b.total} ({b.online} online · {pct}%)
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
+                );
+              })}
+            </div>
+          )}
+        </section>
 
-      {/* 灰度下发与频道切换 */}
-      <section className="card">
-        <div className="download-card-head" style={{ marginBottom: 12 }}>
-          <h2>Fleet rollout</h2>
-          <button
-            type="button"
-            className="secondary small"
-            disabled={unpinBusy}
-            onClick={() => setConfirmUnpin(true)}
-          >
-            Clear all pins…
-          </button>
-        </div>
-        <form className="form-inline" onSubmit={(e) => void onApplyRollout(e)}>
-          <label>
-            Target node
-            <select
-              value={selectedNodeId}
-              onChange={(e) => setSelectedNodeId(e.target.value)}
+        <section className="card">
+          <div className="download-card-head" style={{ marginBottom: 14 }}>
+            <h2>Fleet rollout &amp; version pin</h2>
+            <button
+              type="button"
+              className="ghost small"
+              disabled={unpinBusy}
+              onClick={() => setConfirmUnpin(true)}
             >
-              <option value="">Select node…</option>
-              {nodeList.map((n) => (
-                <option key={n.id} value={n.id}>
-                  {n.name} ({n.agent_version || "?"} · {n.status})
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Channel
-            <select
-              value={selectedChannel}
-              onChange={(e) => setSelectedChannel(e.target.value)}
-            >
-              <option value="">Keep current</option>
-              <option value="stable">stable</option>
-              <option value="dev">dev</option>
-            </select>
-          </label>
-          <label>
-            Pin version
-            <select
-              value={selectedVersion}
-              onChange={(e) => setSelectedVersion(e.target.value)}
-            >
-              <option value="">Follow channel latest</option>
-              {releaseList.map((r) => (
-                <option key={r.id} value={r.version}>
-                  {r.version} ({r.channel})
-                </option>
-              ))}
-            </select>
-          </label>
-          <button
-            type="submit"
-            disabled={rolloutBusy || !selectedNodeId || (!selectedChannel && !selectedVersion)}
-          >
-            {rolloutBusy ? "Applying…" : "Apply rollout"}
-          </button>
-        </form>
-        {rolloutError && (
-          <div className="form-error" role="alert" style={{ marginTop: 10 }}>
-            {rolloutError}
+              Clear all pins…
+            </button>
           </div>
-        )}
-      </section>
+          <form className="form-stack" style={{ maxWidth: "none" }} onSubmit={(e) => void onApplyRollout(e)}>
+            <label>
+              Target node
+              <select
+                value={selectedNodeId}
+                onChange={(e) => setSelectedNodeId(e.target.value)}
+              >
+                <option value="">Select node…</option>
+                {nodeList.map((n) => (
+                  <option key={n.id} value={n.id}>
+                    {n.name} ({n.agent_version || "?"} · {n.status})
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="form-inline">
+              <label>
+                Channel
+                <select
+                  value={selectedChannel}
+                  onChange={(e) => setSelectedChannel(e.target.value)}
+                >
+                  <option value="">Keep current</option>
+                  <option value="stable">stable</option>
+                  <option value="dev">dev</option>
+                </select>
+              </label>
+              <label>
+                Pin version
+                <select
+                  value={selectedVersion}
+                  onChange={(e) => setSelectedVersion(e.target.value)}
+                >
+                  <option value="">Follow channel latest</option>
+                  {releaseList.map((r) => (
+                    <option key={r.id} value={r.version}>
+                      {r.version} ({r.channel})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <button
+              type="submit"
+              disabled={rolloutBusy || !selectedNodeId || (!selectedChannel && !selectedVersion)}
+            >
+              {rolloutBusy ? "Applying…" : "Apply rollout"}
+            </button>
+          </form>
+          {rolloutError && (
+            <div className="form-error" role="alert" style={{ marginTop: 10 }}>
+              {rolloutError}
+            </div>
+          )}
+        </section>
+      </div>
 
       {/* 发布版本列表 */}
       {releases && (

@@ -1,11 +1,9 @@
 /**
- * RTV Desktop HUD 统计纯函数模块（Phase 4 模块化拆分的起点）：
- * - 按真实经过时间做滑动差分速率（Mbps / pkt/s / fps），容忍采样间隔抖动、
- *   Worker 重建导致的计数器归零，永不产生负数 / NaN / Infinity。
- * - 将服务器广播的 controlState 规范化为顶栏与统计面板可直接展示的状态结构。
+ * RTV Desktop HUD 统计纯函数模块：
+ * - 按真实经过时间做滑动差分速率（Mbps / pkt/s / fps），永不产生负数 / NaN / Infinity。
+ * - 将服务器广播的 controlState 规范化为统一英文 HUD 状态结构。
  */
 
-/** Worker 单次 stats 采样快照（附主线程采样时间戳 ms）。 */
 export interface HudCounterSnapshot {
   pkts: number;
   bytes: number;
@@ -13,14 +11,12 @@ export interface HudCounterSnapshot {
   timestampMs: number;
 }
 
-/** 差分后的每秒速率指标。 */
 export interface HudRates {
   mbps: number;
   pktRate: number;
   fps: number;
 }
 
-/** 控制权状态展示模型。 */
 export interface ControlDisplayState {
   label: string;
   tone: "ok" | "warn" | "";
@@ -29,12 +25,6 @@ export interface ControlDisplayState {
 
 export const ZERO_HUD_RATES: HudRates = { mbps: 0, pktRate: 0, fps: 0 };
 
-/**
- * 计算相邻两次累计采样快照之间的每秒速率（码率 Mbps、收包 pkt/s、解码 fps）。
- *
- * - prev 为 null（首样本）或时间差 ≤ 0：返回全 0。
- * - 任一累计计数器回退（如重连重启 Worker）：该项增量夹紧到 0，不输出负速率。
- */
 export function computeHudRates(
   prev: HudCounterSnapshot | null,
   curr: HudCounterSnapshot,
@@ -55,58 +45,70 @@ export function computeHudRates(
   };
 }
 
-/** 格式化码率为定宽小数（例："12.40 Mbps"）。 */
 export function formatMbps(mbps: number): string {
   const safe = Number.isFinite(mbps) && mbps > 0 ? mbps : 0;
   return `${safe.toFixed(2)} Mbps`;
 }
 
-/** 格式化每秒收包数（例："420 pkt/s"）。 */
 export function formatPktRate(pktRate: number): string {
   const safe = Number.isFinite(pktRate) && pktRate > 0 ? Math.round(pktRate) : 0;
   return `${safe} pkt/s`;
 }
 
-/**
- * 将服务器 controlState 广播翻译为清晰的 UI 标签与语义色。
- */
+/** 将服务器 controlState 广播翻译为统一英文 UI 标签与语义色。 */
 export function describeControlState(
   control: { holder: string; name: string } | null,
   selfSessionId: string,
   inputOn: boolean,
+  viewOnly = false,
 ): ControlDisplayState {
+  if (viewOnly) {
+    if (control?.holder && control.holder !== selfSessionId) {
+      const holderName = control.name || "Other user";
+      return {
+        label: `View-only · ${holderName}`,
+        tone: "warn",
+        detail: `${holderName} currently holds control (your cluster role is viewer — read-only)`,
+      };
+    }
+    return {
+      label: "View-only",
+      tone: "warn",
+      detail: "Read-only session (cluster role is viewer — operator or owner role required to take control)",
+    };
+  }
   if (control === null) {
     return {
-      label: "控制：等待同步",
+      label: "Control: Syncing",
       tone: "",
-      detail: "等待服务器广播控制权归属",
+      detail: "Waiting for server control lease state",
     };
   }
   if (!control.holder) {
     return {
-      label: "控制：空闲",
+      label: "Control: Idle",
       tone: "",
-      detail: "当前无人持有控制权，点击“接管控制”可获取",
+      detail: "No active controller — click Take Control to acquire lease",
     };
   }
   if (selfSessionId && control.holder === selfSessionId) {
     if (inputOn) {
       return {
-        label: "控制：本机（控制中）",
+        label: "Control: You (active)",
         tone: "ok",
-        detail: "你正在向远程桌面注入键鼠输入",
+        detail: "Keyboard & mouse input injection is active",
       };
     }
     return {
-      label: "控制：本机（已持控）",
+      label: "Control: You (paused)",
       tone: "ok",
-      detail: "你持有控制权，当前输入注入已暂停",
+      detail: "You hold the control lease; input injection is paused",
     };
   }
-  const holderName = control.name || "其他用户";
+  const holderName = control.name || "Other user";
   return {
-    label: `控制：${holderName}`,
+    label: `Control: ${holderName}`,
     tone: "warn",
-    detail: `${holderName} 当前持有控制权，点击“接管控制”可抢占`,
+    detail: `${holderName} currently holds control — click Take Control to preempt`,
   };
 }
