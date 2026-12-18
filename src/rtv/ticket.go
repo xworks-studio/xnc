@@ -228,8 +228,11 @@ func (v *Verifier) Verify(token string) (Ticket, error) {
 	if err := json.Unmarshal(payload, &c); err != nil || c.V != ticketV1 {
 		return Ticket{}, ErrBadToken
 	}
+	v.mu.Lock()
+	keys := v.keys
+	v.mu.Unlock()
 	valid := false
-	for _, k := range v.keys {
+	for _, k := range keys {
 		if ed25519.Verify(k, payload, sig) {
 			valid = true
 			break

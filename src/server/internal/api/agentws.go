@@ -127,11 +127,15 @@ func (h *handlers) agentConnect(w http.ResponseWriter, r *http.Request) {
 
 	// 快速版本检查 ①：HELLO_ACK 回执携带目标版本；握手后版本落后则立即
 	// 下发 UPDATE_AVAILABLE（重连/重启/开机场景秒级感知）。
+	// h.reg.Add(conn) 之后该连接已对并发 API 写者可见，一切写帧必须统一经
+	// sendControl（wmu 串行化），避免与 SESSION_OPEN 并发破坏帧边界。
 	targetVer := ""
 	if rel, ok := h.targetReleaseFor(ctx, node.ID); ok {
 		targetVer = rel.Version
 	}
-	h.writeJSON(ctx, c, proto.TypeHelloAck, proto.HelloAck{TargetVersion: targetVer})
+	if ack, err := proto.NewMsg(proto.TypeHelloAck, proto.HelloAck{TargetVersion: targetVer}); err == nil {
+		_ = sendControl(ack)
+	}
 	if targetVer != "" && targetVer != hello.AgentVersion {
 		h.maybeOfferUpdate(ctx, node.ID, hello.AgentVersion, sendControl)
 	}
@@ -167,11 +171,23 @@ func (h *handlers) agentConnect(w http.ResponseWriter, r *http.Request) {
 			_ = sendControl(ack)
 		case proto.TypeUpdateAudit:
 			// agent 更新结果审计（spec §9.4：update_ok / update_rollback）。
-			// 最小接受：记审计日志（DB 化留给后续任务，spec §9 未定义表）。
+			// 同时落结构化日志与 audit_logs 表，支撑 Web 审计页回溯全网升级健康度。
 			var ua proto.UpdateAudit
 			if m.Decode(&ua) == nil {
 				slog.Info("agent update audit", "node", node.ID, "event", ua.Event,
 					"from", ua.From, "to", ua.To, "reason", ua.Reason)
+				if h.st != nil && ua.Event != "" {
+					actx, acancel := context.WithTimeout(context.Background(), auditInsertTimeout)
+					_ = h.st.Q().InsertAuditLog(actx, sqlc.InsertAuditLogParams{
+						ClusterID: pgUUID(node.ClusterID),
+						NodeID:    pgUUID(node.ID),
+						Action:    "agent." + ua.Event,
+						Metadata: mustJSON(map[string]string{
+							"from": ua.From, "to": ua.To, "reason": ua.Reason,
+						}),
+					})
+					acancel()
+				}
 			}
 		case proto.TypeUpdateStatus:
 			// 更新阶段上报（历史消息类型，容忍接收仅记日志；最终确认 =
@@ -201,14 +217,20 @@ func (h *handlers) agentConnect(w http.ResponseWriter, r *http.Request) {
 			// 连接 → 关闭本连接（关闭即确认；失败先发 ERROR 帧再关闭）。
 			if err := h.nodeDelete(ctx, node); err != nil {
 				slog.Warn("node deregister failed", "node", node.ID, "err", err)
-				h.writeJSON(ctx, c, proto.TypeError, proto.ErrorPayload{
-					Code: proto.CodeInternal, Message: "deregister failed"})
+				if errMsg, merr := proto.NewMsg(proto.TypeError, proto.ErrorPayload{
+					Code: proto.CodeInternal, Message: "deregister failed",
+				}); merr == nil {
+					_ = sendControl(errMsg)
+				}
 			}
 			_ = c.Close(websocket.StatusNormalClosure, "node deleted")
 			return
 		default:
-			h.writeJSON(ctx, c, proto.TypeError, proto.ErrorPayload{
-				Code: proto.CodeInternal, Message: "unexpected message"})
+			if errMsg, merr := proto.NewMsg(proto.TypeError, proto.ErrorPayload{
+				Code: proto.CodeInternal, Message: "unexpected message",
+			}); merr == nil {
+				_ = sendControl(errMsg)
+			}
 		}
 	}
 }

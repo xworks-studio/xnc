@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { api, APIError } from "../api";
+import Drawer from "../components/Drawer";
+import KpiCard from "../components/KpiCard";
 import Modal from "../components/Modal";
 import type { UserDTO } from "../types";
 
-/** "42s ago" / "5m ago" / local datetime — null means never logged in. */
 function lastLogin(iso: string | null | undefined): string {
   if (!iso) return "never";
   const ms = Date.now() - Date.parse(iso);
@@ -14,21 +15,23 @@ function lastLogin(iso: string | null | undefined): string {
   return new Date(iso).toLocaleString();
 }
 
+function initialsOf(name?: string, email?: string): string {
+  const src = (name || email || "U").trim();
+  const parts = src.split(/[\s@._-]+/).filter(Boolean);
+  if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+  return src.slice(0, 2).toUpperCase();
+}
+
 /**
- * User management（2026-09-14 三轮迭代）：列表只呈现事实——显示名（含
- * admin 徽章）/ 邮箱 / 上次登录；全部管理动作（改名、管理员设置、重置密码、
- * 删除用户）收进单一 "Manage" 对话框。admin-only（users.is_admin，服务端
- * 强制）。删除带两步确认；最后 admin / 名下有节点由服务端保护、错误内联。
+ * Users 管理（Obsidian 重构版）：4 列微柱状概览条 + 头像首字母高密度表 + 右侧滑出 Manage Drawer。
  */
 export default function Users() {
   const [users, setUsers] = useState<UserDTO[] | null>(null);
   const [forbidden, setForbidden] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-
   const [query, setQuery] = useState("");
 
-  // 创建对话框。
   const [createOpen, setCreateOpen] = useState(false);
   const [email, setEmail] = useState("");
   const [displayName, setDisplayName] = useState("");
@@ -36,7 +39,6 @@ export default function Users() {
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
 
-  // 管理对话框（单用户全部管理动作）。
   const [target, setTarget] = useState<UserDTO | null>(null);
   const [nameValue, setNameValue] = useState("");
   const [pwdValue, setPwdValue] = useState("");
@@ -64,10 +66,20 @@ export default function Users() {
   const filtered = q
     ? usersList.filter(
         (u) =>
-          u.email.toLowerCase().includes(q) ||
-          u.display_name.toLowerCase().includes(q),
+          u.email.toLowerCase().includes(q) || u.display_name.toLowerCase().includes(q),
       )
     : usersList;
+
+  const stats = useMemo(() => {
+    const total = usersList.length;
+    const admins = usersList.filter((u) => u.is_admin).length;
+    const now = Date.now();
+    const active24h = usersList.filter(
+      (u) => u.last_login_at && now - Date.parse(u.last_login_at) < 86_400_000,
+    ).length;
+    const neverLogged = usersList.filter((u) => !u.last_login_at).length;
+    return { total, admins, active24h, neverLogged };
+  }, [usersList]);
 
   function openManage(u: UserDTO) {
     setTarget(u);
@@ -121,6 +133,21 @@ export default function Users() {
     }
   }
 
+  async function onRevokeSessions() {
+    if (!target) return;
+    setDialogBusy(true);
+    setDialogError(null);
+    setDialogNotice(null);
+    try {
+      await api<void>(`/api/users/${target.id}/revoke-sessions`, { method: "POST" });
+      setDialogNotice("All active sessions revoked");
+    } catch (err) {
+      setDialogError(err instanceof Error ? err.message : "failed to revoke sessions");
+    } finally {
+      setDialogBusy(false);
+    }
+  }
+
   async function onDeleteUser() {
     if (!target) return;
     setDialogBusy(true);
@@ -140,7 +167,7 @@ export default function Users() {
 
   if (forbidden) {
     return (
-      <div>
+      <div className="page-stack">
         <h1>Users</h1>
         <div className="card">
           <p className="dim" style={{ margin: 0 }}>
@@ -152,13 +179,13 @@ export default function Users() {
   }
 
   return (
-    <div>
+    <div className="page-stack">
       <div className="page-head">
-        <div>
+        <div className="page-head-left">
           <h1>Users</h1>
-          <p className="page-sub">
-            {users ? `${users.length} user${users.length === 1 ? "" : "s"}` : "…"}
-          </p>
+          <span className="page-sub">
+            {users ? `${stats.total} account${stats.total === 1 ? "" : "s"} · ${stats.admins} platform admin${stats.admins === 1 ? "" : "s"}` : "Loading…"}
+          </span>
         </div>
         <div className="page-actions">
           <input
@@ -169,11 +196,51 @@ export default function Users() {
             onChange={(e) => setQuery(e.target.value)}
             aria-label="Search users"
           />
-          <button onClick={() => { setCreateOpen(true); setCreateError(null); }}>
-            New user
+          <button
+            type="button"
+            onClick={() => {
+              setCreateOpen(true);
+              setCreateError(null);
+            }}
+          >
+            + New user
           </button>
         </div>
       </div>
+
+      {users && (
+        <div className="kpi-grid">
+          <KpiCard
+            label="Total users"
+            value={stats.total}
+            footnote="Personal cluster auto-provisioned"
+            tone="cyan"
+            ratio={Math.min(1, stats.total / Math.max(1, stats.total))}
+          />
+          <KpiCard
+            label="Platform admins"
+            value={stats.admins}
+            footnote="Explicit users.is_admin grant"
+            tone="violet"
+            ratio={stats.total > 0 ? stats.admins / stats.total : 0}
+          />
+          <KpiCard
+            label="Active last 24h"
+            value={stats.active24h}
+            footnote="Web console & xnc CLI logins"
+            tone="ok"
+            ratio={stats.total > 0 ? stats.active24h / stats.total : 0}
+          />
+          <KpiCard
+            label="Never signed in"
+            value={stats.neverLogged}
+            footnote="Awaiting initial authentication"
+            footTone={stats.neverLogged > 0 ? "warn" : undefined}
+            tone="warn"
+            ratio={stats.total > 0 ? stats.neverLogged / stats.total : 0}
+          />
+        </div>
+      )}
 
       {error && <div className="form-error" role="alert">{error}</div>}
       {notice && <div className="notice" role="status">{notice}</div>}
@@ -185,23 +252,39 @@ export default function Users() {
               <tr>
                 <th>Display name</th>
                 <th>Email</th>
+                <th>Role</th>
                 <th>Last login</th>
-                <th></th>
+                <th style={{ textAlign: "right" }}>Action</th>
               </tr>
             </thead>
             <tbody>
               {filtered.map((u) => (
-                <tr key={u.id}>
+                <tr key={u.id} className={target?.id === u.id ? "row-selected" : ""}>
                   <td>
-                    <span className="user-email">{u.display_name || "—"}</span>
-                    {u.is_admin && <span className="tag tag-admin">admin</span>}
+                    <span className="user-cell">
+                      <span className={`avatar-dot ${u.is_admin ? "violet" : "muted"}`}>
+                        {initialsOf(u.display_name, u.email)}
+                      </span>
+                      <span className="user-email">{u.display_name || "—"}</span>
+                    </span>
                   </td>
-                  <td>{u.email}</td>
-                  <td className="dim" title={u.last_login_at ?? undefined}>
+                  <td className="mono dim">{u.email}</td>
+                  <td>
+                    {u.is_admin ? (
+                      <span className="tag tag-admin">platform admin</span>
+                    ) : (
+                      <span className="tag">member</span>
+                    )}
+                  </td>
+                  <td className="mono muted" title={u.last_login_at ?? undefined}>
                     {lastLogin(u.last_login_at)}
                   </td>
                   <td className="cell-actions">
-                    <button className="secondary small" onClick={() => openManage(u)}>
+                    <button
+                      type="button"
+                      className="secondary small"
+                      onClick={() => openManage(u)}
+                    >
                       Manage…
                     </button>
                   </td>
@@ -248,7 +331,7 @@ export default function Users() {
                 required
               />
             </label>
-            <p className="dim" style={{ margin: 0, fontSize: 13 }}>
+            <p className="muted" style={{ margin: 0, fontSize: 12 }}>
               A personal default cluster is created automatically.
             </p>
             {createError && <div className="form-error" role="alert">{createError}</div>}
@@ -265,10 +348,13 @@ export default function Users() {
       )}
 
       {target && (
-        <Modal title="Manage user" onClose={() => setTarget(null)}>
+        <Drawer title={`Manage · ${target.display_name || target.email}`} onClose={() => setTarget(null)}>
           <div className="manage-head">
+            <span className={`avatar-dot ${target.is_admin ? "violet" : "cyan"}`}>
+              {initialsOf(target.display_name, target.email)}
+            </span>
             <span className="user-email">{target.display_name || target.email}</span>
-            <span className="dim">{target.email}</span>
+            <span className="mono muted">{target.email}</span>
             {target.is_admin && <span className="tag tag-admin">admin</span>}
           </div>
 
@@ -288,33 +374,32 @@ export default function Users() {
                 autoComplete="off"
               />
             </label>
-            <button type="submit" className="secondary small" disabled={dialogBusy}>
+            <button type="submit" className="secondary" disabled={dialogBusy}>
               Save
             </button>
           </form>
 
-          <div className="manage-section">
-            <div className="manage-line">
-              <span>
-                Platform admin
-                <span className="dim" style={{ marginLeft: 8 }}>
-                  {target.is_admin ? "grants full console access" : "not an admin"}
-                </span>
-              </span>
-              <button
-                className="secondary small"
-                disabled={dialogBusy}
-                onClick={async () => {
-                  const ok = await patch(
-                    { is_admin: !target.is_admin },
-                    target.is_admin ? "Admin access revoked" : "Admin access granted",
-                  );
-                  if (ok) setTarget({ ...target, is_admin: !target.is_admin });
-                }}
-              >
-                {target.is_admin ? "Revoke" : "Make admin"}
-              </button>
+          <div className="manage-card-row">
+            <div>
+              <div className="user-email">Platform admin</div>
+              <div className="muted" style={{ fontSize: 12 }}>
+                {target.is_admin ? "Grants full console & relay access" : "Standard member access"}
+              </div>
             </div>
+            <button
+              type="button"
+              className="secondary small"
+              disabled={dialogBusy}
+              onClick={async () => {
+                const ok = await patch(
+                  { is_admin: !target.is_admin },
+                  target.is_admin ? "Admin access revoked" : "Admin access granted",
+                );
+                if (ok) setTarget({ ...target, is_admin: !target.is_admin });
+              }}
+            >
+              {target.is_admin ? "Revoke" : "Make admin"}
+            </button>
           </div>
 
           <form
@@ -322,7 +407,10 @@ export default function Users() {
             onSubmit={async (e) => {
               e.preventDefault();
               const ok = await patch({ password: pwdValue }, "Password reset (next login)");
-              if (ok) { setPwdValue(""); setTarget(null); }
+              if (ok) {
+                setPwdValue("");
+                setTarget(null);
+              }
             }}
           >
             <label>
@@ -336,22 +424,52 @@ export default function Users() {
                 required
               />
             </label>
-            <button type="submit" className="secondary small" disabled={dialogBusy || !pwdValue}>
+            <button type="submit" className="secondary" disabled={dialogBusy || !pwdValue}>
               Reset
             </button>
           </form>
 
-          <div className="manage-section manage-danger">
+          <div className="manage-card-row">
+            <div>
+              <div className="user-email">Active sessions</div>
+              <div className="muted" style={{ fontSize: 12 }}>
+                Invalidate all web &amp; CLI JWT tokens
+              </div>
+            </div>
+            <button
+              type="button"
+              className="secondary small"
+              disabled={dialogBusy}
+              onClick={() => void onRevokeSessions()}
+            >
+              Revoke sessions
+            </button>
+          </div>
+
+          <div className="manage-danger">
             <div className="manage-line">
-              <span className="dim" style={{ fontSize: 13 }}>
-                Delete user — their clusters must contain no nodes.
-              </span>
+              <div>
+                <div style={{ color: "var(--status-danger)", fontWeight: 500 }}>Delete user</div>
+                <div className="dim" style={{ fontSize: 12 }}>
+                  Their clusters must contain zero nodes.
+                </div>
+              </div>
               {confirmDelete ? (
-                <button className="danger small" disabled={dialogBusy} onClick={() => void onDeleteUser()}>
+                <button
+                  type="button"
+                  className="danger small"
+                  disabled={dialogBusy}
+                  onClick={() => void onDeleteUser()}
+                >
                   {dialogBusy ? "Deleting…" : "Confirm delete"}
                 </button>
               ) : (
-                <button className="danger small" disabled={dialogBusy} onClick={() => setConfirmDelete(true)}>
+                <button
+                  type="button"
+                  className="danger small"
+                  disabled={dialogBusy}
+                  onClick={() => setConfirmDelete(true)}
+                >
                   Delete…
                 </button>
               )}
@@ -360,7 +478,7 @@ export default function Users() {
 
           {dialogError && <div className="form-error" role="alert">{dialogError}</div>}
           {dialogNotice && <div className="notice" role="status">{dialogNotice}</div>}
-        </Modal>
+        </Drawer>
       )}
     </div>
   );

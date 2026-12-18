@@ -19,6 +19,7 @@ mod desktop;
 mod encoder;
 mod framing;
 mod input;
+mod keepalive;
 mod keymap;
 mod qos;
 mod rs;
@@ -315,13 +316,19 @@ fn main() -> Result<()> {
 
     // 采集 + 编码主循环（带重建：显示器/编码器异常恢复）
     let _rt = rt;
+    // 显示器防休眠 RAII 守卫（绑定采集主线程：按 viewer 0 <-> >0 切换
+    // ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED，进程退出/析构自动恢复
+    // ES_CONTINUOUS，无 viewer 时允许机器正常熄屏休眠）。
+    let mut keepalive = keepalive::DisplayKeepalive::new();
     // 重建退避 200ms→100ms 起步：盒盖过渡时第一次重建（面板消亡 → 重枚举
     // 虚拟屏）尽早发生；封顶 3s 不变（防坏环境下的忙循环）。
     let mut backoff = Duration::from_millis(100);
     loop {
-        match run_pipeline(&shared, &cfg) {
+        match run_pipeline(&shared, &cfg, &mut keepalive) {
             Ok(()) => unreachable!("pipeline only returns on error"),
             Err(e) => {
+                // 管线重启间隙同步一次 viewer 数：若所有 viewer 已离开则立即释放保活。
+                keepalive.sync(shared.viewers.load(Ordering::SeqCst));
                 tracing::warn!(?e, retry_in_ms = backoff.as_millis() as u64, "pipeline restart");
                 std::thread::sleep(backoff);
                 backoff = (backoff * 2).min(Duration::from_secs(3));
@@ -331,18 +338,14 @@ fn main() -> Result<()> {
 }
 
 /// 一轮完整采集→编码管线；返回 Err 时上层带退避重启（rustdesk SWITCH 模式）。
-fn run_pipeline(shared: &Arc<Shared>, cfg: &RunConfig) -> Result<()> {
-    // 显示器保活（Sunshine display_base.cpp:241-248 同款，2026-09-16 实测
-    // 踩坑后引入）：会话期全程持有 ES_DISPLAY_REQUIRED。屏一旦睡着：DXGI
-    // 立即零帧（黑屏/停更），兜底 GDI 全帧 BitBlt ~60ms/帧（2880x1800 实测）
-    // → 控制延迟 200-350ms 且掉帧；更糟的是"睡着→探测→唤醒→再睡"循环。
-    // SetThreadExecutionState 是线程级状态：本函数跑在 host 主线程（采集
-    // 线程），管线重启同线程复用、状态持续；进程退出自动清零。
-    unsafe {
-        winapi::um::winbase::SetThreadExecutionState(
-            winapi::um::winnt::ES_CONTINUOUS | winapi::um::winnt::ES_DISPLAY_REQUIRED,
-        );
-    }
+fn run_pipeline(
+    shared: &Arc<Shared>,
+    cfg: &RunConfig,
+    keepalive: &mut keepalive::DisplayKeepalive,
+) -> Result<()> {
+    // 若进入管线时已有活跃 viewer（如重连/分辨率切换后重建），在枚举显示器
+    // 前先启用保活并唤醒可能已熄灭的物理屏；无 viewer 时保持释放态。
+    keepalive.sync(shared.viewers.load(Ordering::SeqCst));
     let mut capturer =
         ScreenCapturer::new(cfg.display, cfg.cursor).context("create capturer")?;
     let (w, h) = (capturer.width, capturer.height);
@@ -404,6 +407,8 @@ fn run_pipeline(shared: &Arc<Shared>, cfg: &RunConfig) -> Result<()> {
 
         // ---- viewer 增加时强制产帧（静止桌面下新 viewer 否则等不到 IDR）----
         let viewers = shared.viewers.load(Ordering::SeqCst);
+        // 仅在有活跃 viewer 时阻止物理显示器熄屏/系统休眠；归零后立即释放。
+        keepalive.sync(viewers);
         if viewers > prev_viewers && viewers > 0 {
             tracing::info!(prev = prev_viewers, now = viewers, "viewer joined, force frame");
             capturer.force_frame();

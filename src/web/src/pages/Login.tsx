@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useAuth } from "../auth";
+import { BrandMark } from "../components/Icons";
 
 export default function Login() {
   const { login } = useAuth();
@@ -21,7 +22,6 @@ export default function Login() {
       await login(email, password);
       navigate(from, { replace: true });
     } catch (err) {
-      // 401 invalid credentials (or network failure) — surface the message.
       setError(err instanceof Error ? err.message : "login failed");
     } finally {
       setBusy(false);
@@ -30,39 +30,67 @@ export default function Login() {
 
   return (
     <div className="login-page">
-      <form className="login-card" onSubmit={onSubmit}>
-        <h1>XNC</h1>
-        <p className="login-sub">Sign in to the XNC console</p>
-        <label>
-          Email
-          <input
-            type="email"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            autoComplete="username"
-            autoFocus
-            required
-          />
-        </label>
-        <label>
-          Password
-          <input
-            type="password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            autoComplete="current-password"
-            required
-          />
-        </label>
-        {error && <div className="form-error" role="alert">{error}</div>}
-        <button type="submit" disabled={busy}>
-          {busy ? "Signing in…" : "Sign in"}
-        </button>
-        <p className="login-foot dim">
-          Need the node installer?{" "}
-          <Link to="/download">Download installer</Link>
-        </p>
-      </form>
+      <header className="login-topbar">
+        <div className="brand-wrap">
+          <BrandMark size={28} />
+          <span className="download-brand">XNC</span>
+        </div>
+        <Link to="/download" className="btn secondary small">
+          Download installer →
+        </Link>
+      </header>
+
+      <div className="login-center">
+        <form className="login-card" onSubmit={onSubmit}>
+          <div className="login-card-head">
+            <BrandMark size={36} />
+            <h1>Sign in to XNC</h1>
+            <p className="login-sub">
+              Manage Windows &amp; Linux nodes, terminals, and live desktops
+            </p>
+          </div>
+
+          <label>
+            Email
+            <input
+              type="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="you@xnc.app"
+              autoComplete="username"
+              autoFocus
+              required
+            />
+          </label>
+          <label>
+            Password
+            <input
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="••••••••••••"
+              autoComplete="current-password"
+              required
+            />
+          </label>
+
+          {error && (
+            <div className="form-error" role="alert">
+              {error}
+            </div>
+          )}
+
+          <button type="submit" disabled={busy}>
+            {busy ? "Signing in…" : "Sign in"}
+          </button>
+
+          <p className="login-foot dim">
+            Need the node installer? <Link to="/download">Download installer →</Link>
+          </p>
+        </form>
+
+        <span className="badge badge-online">Control plane online · Relay-routed data plane</span>
+      </div>
     </div>
   );
 }

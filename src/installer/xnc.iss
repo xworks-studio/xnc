@@ -1,4 +1,4 @@
-; xnc.iss - XNC unified installer (spec 2026-09-03-innosetup-installer
+﻿; xnc.iss - XNC unified installer (spec 2026-09-03-innosetup-installer
 ; sections 3/8/9.3). One setup.exe serves install/repair/upgrade/uninstall;
 ; services are disposable derived state - every install path is
 ; stop -> delete -> recreate with a full declaration each time (never
@@ -76,6 +76,9 @@ Name: "custom"; Description: "Custom installation"; Flags: iscustom
 Name: "agent"; Description: "XNC Agent + CLI (required)"; Types: full custom; Flags: fixed
 Name: "desktop"; Description: "XNC Core + Desktop (remote desktop sessions)"; Types: full custom
 Name: "shell"; Description: "XNC Shell (ConPTY shell sessions)"; Types: full custom
+; computer-use（2026-11-13 原生设计）：UIA 语义面会话引擎；无服务、无
+; 状态目录——core 按会话拉起，日志归 ProgramData XNC logs xnc-uia.log。
+Name: "cu"; Description: "XNC Computer-Use (UIA semantic GUI automation)"; Types: full custom
 ; IDD 虚拟显示器（可选；驱动本身惰性——显示器由 agent 在桌面会话触发时动态
 ; 创建，默认不产生任何虚拟屏）。IddCx 需 Win10 19041+。
 Name: "idd"; Description: "XWorks XNC Virtual Display (IDD 虚拟显示器)"; Types: full custom; MinVersion: 10.0.19041
@@ -88,6 +91,7 @@ Source: "..\..\bin\xnc.exe"; DestDir: "{app}"; Components: agent; Flags: ignorev
 Source: "..\..\bin\xnc-core.exe"; DestDir: "{app}"; Components: desktop; Flags: ignoreversion
 Source: "..\..\bin\xnc-host.exe"; DestDir: "{app}"; Components: desktop; Flags: ignoreversion
 Source: "..\..\bin\xnc-shell.exe"; DestDir: "{app}"; Components: shell; Flags: ignoreversion
+Source: "..\..\bin\xnc-uia.exe"; DestDir: "{app}"; Components: cu; Flags: ignoreversion
 ; 签名公钥：安装时导入本机信任（自签过渡期的机群信任分发；正式 CA 后移除）
 Source: "codesign.cer"; DestDir: "{tmp}"; Flags: ignoreversion
 ; IDD 虚拟显示器驱动包（组件 idd；built by installer/build.ps1 的
@@ -236,7 +240,7 @@ begin
     '# install dir (mirror-path match; dev machines may run same-named exes' + #13#10 +
     '# from elsewhere).' + #13#10 +
     '$prefix = $InstallDir.TrimEnd(''\'') + ''\''' + #13#10 +
-    '$procs = @(Get-CimInstance Win32_Process -Filter ''Name="xnc-host.exe" OR Name="xnc-shell.exe"'' -ErrorAction SilentlyContinue)' + #13#10 +
+    '$procs = @(Get-CimInstance Win32_Process -Filter ''Name="xnc-host.exe" OR Name="xnc-shell.exe" OR Name="xnc-uia.exe"'' -ErrorAction SilentlyContinue)' + #13#10 +
     'foreach ($p in $procs) {' + #13#10 +
     '    if ($p.ExecutablePath -and $p.ExecutablePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {' + #13#10 +
     '        Log "prep: killing residual $($p.Name) pid=$($p.ProcessId)"' + #13#10 +

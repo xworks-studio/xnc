@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -78,7 +79,9 @@ func (s *Server) handleHostConn(conn *quic.Conn) {
 		return writeCtrlFrame(stream, v)
 	}
 
-	// 媒体 datagram → 扇出（注册前丢弃：h.NodeID 为空，cur != h）
+	// 媒体 datagram → 扇出（注册前丢弃：regNode 未置位；以 atomic.Pointer
+	// 跨协程同步，避免与 hello 写 h.NodeID 触发数据竞态）。
+	var regNode atomic.Pointer[string]
 	go func() {
 		for {
 			data, err := conn.ReceiveDatagram(ctx)
@@ -86,7 +89,11 @@ func (s *Server) handleHostConn(conn *quic.Conn) {
 				slog.Info("rtv: host datagram loop ended", "remote", remote, "err", err)
 				return
 			}
-			if cur := s.Hub.Host(h.NodeID); cur == h {
+			nid := regNode.Load()
+			if nid == nil {
+				continue
+			}
+			if cur := s.Hub.Host(*nid); cur == h {
 				h.fanoutMedia(data)
 			}
 		}
@@ -120,6 +127,8 @@ func (s *Server) handleHostConn(conn *quic.Conn) {
 			}
 			h.NodeID = m.NodeID
 			s.Hub.RegisterHost(m.NodeID, h)
+			nid := m.NodeID
+			regNode.Store(&nid)
 		case "config":
 			h.cacheConfig(v)
 			h.broadcastControl(v)

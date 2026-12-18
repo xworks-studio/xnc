@@ -41,6 +41,11 @@ type Manager struct {
 	ShellIdleTimeout time.Duration
 	ShellMaxLifetime time.Duration
 
+	// —— computer-use 会话治理（2026-11-13 原生设计 §8）：每节点并发
+	// 上限（默认 2——CU 引擎是用户会话内的重量级 UIA 进程）；idle/
+	// max-lifetime 复用 Shell* 参数（30m/8h 语义合适），不单设。
+	CuPerNode int
+
 	// —— desktop 会话治理（M1-Slice2）：每节点并发会话上限（默认 4，对齐
 	// agent host pipe 的 max_subs=4——多 viewer 各自独立会话，T6 门 ③；
 	// agent 引用计数语义见 T4 报告）+ idle 无信令活动关闭（pump 每帧刷新
@@ -57,6 +62,13 @@ type Manager struct {
 	// DesktopStealCooldown：显式接管（TakeDesktopControl 抢他人活约）后的
 	// 防抖窗口——窗口内第三个会话再抢会被拒（防两人对点互抢；测试可缩短）。
 	DesktopStealCooldown time.Duration
+
+	// RelayOrphanTimeout：经外置 relay 路由（MarkRelayRouted 停掉了 Opening
+	// TTL）且无专属 idle 策略的会话（exec/file/tunnel）的孤儿回收兜底阈值。
+	// 正常存活期间 relay 每 10s 经 RELAY_STATS.ActiveSids 代 Touch；若 relay
+	// 断控/重启丢失 RELAY_SESSION_CLOSED，超过本阈值未再收到活跃触碰即回收，
+	// 防止会话表永久泄漏。0 = 禁用；默认 3 分钟。
+	RelayOrphanTimeout time.Duration
 
 	// desktopLeases：per-node 输入 lease 仲裁表（M2-Slice3 Task 4，spec
 	// §11.1）。server 只裁「谁 MAY hold」——每节点同时至多一个活约；执行
@@ -139,8 +151,10 @@ func New(reg *registry.Registry, log *slog.Logger) *Manager {
 		reg: reg, log: log, sessions: map[string]*session{},
 		desktopLeases: map[uuid.UUID]*desktopLease{},
 		ShellPerNode:  10, ShellIdleTimeout: 30 * time.Minute, ShellMaxLifetime: 8 * time.Hour,
+		CuPerNode:    2,
 		DesktopPerNode: 8, DesktopIdleTimeout: 5 * time.Minute, DesktopLeaseTTL: 60 * time.Second,
 		DesktopStealCooldown: 3 * time.Second,
+		RelayOrphanTimeout:   3 * time.Minute,
 		janitorInterval:      janitorDefaultInterval,
 		stopJanitor:          make(chan struct{}),
 		kickJanitor:          make(chan struct{}, 1),
@@ -161,27 +175,39 @@ func newToken() string {
 }
 
 func (m *Manager) Create(nodeID, userID uuid.UUID, kind string, params json.RawMessage) (*CreateResult, *proto.APIError) {
+	return m.create(nodeID, userID, kind, params, kind == proto.KindDesktop)
+}
+
+// CreateDesktop 创建桌面会话并按 allowLease 决定是否允许参与输入约竞争
+// （viewer 只读观战传 allowLease=false，永不抢占节点输入 lease）。
+func (m *Manager) CreateDesktop(nodeID, userID uuid.UUID, params json.RawMessage, allowLease bool) (*CreateResult, *proto.APIError) {
+	return m.create(nodeID, userID, proto.KindDesktop, params, allowLease)
+}
+
+func (m *Manager) create(nodeID, userID uuid.UUID, kind string, params json.RawMessage, allowDesktopLease bool) (*CreateResult, *proto.APIError) {
 	if !m.reg.Online(nodeID.String()) {
 		return nil, proto.Err(409, proto.CodeNodeOffline, "node is offline")
 	}
+	now := time.Now()
 	s := &session{
 		ID: uuid.NewString(), Kind: kind, NodeID: nodeID, UserID: userID,
 		Params: params, agentToken: newToken(), clientToken: newToken(),
-		expiresAt: time.Now().Add(openingTTL),
+		expiresAt: now.Add(openingTTL),
+		startedAt: now,
 	}
+	s.lastActivity.Store(now.UnixNano())
 	switch kind {
 	case proto.KindShell:
 		// 治理参数创建时快照：janitor 只读会话内副本，免与配置覆写竞争。
-		now := time.Now()
-		s.startedAt = now
-		s.lastActivity.Store(now.UnixNano())
+		s.idleTimeout = m.ShellIdleTimeout
+		s.maxLifetime = m.ShellMaxLifetime
+	case proto.KindComputerUse:
+		// CU 复用 shell 的 idle/max-lifetime 治理（janitor 同路径扫
+		// lastActivity）；每节点并发上限独立（见下方锁内判定）。
 		s.idleTimeout = m.ShellIdleTimeout
 		s.maxLifetime = m.ShellMaxLifetime
 	case proto.KindDesktop:
 		// desktop 只有 idle 治理（无寿命上限：长时间观看合法，输入 = Slice3）。
-		now := time.Now()
-		s.startedAt = now
-		s.lastActivity.Store(now.UnixNano())
 		s.idleTimeout = m.DesktopIdleTimeout
 	}
 	m.mu.Lock()
@@ -190,6 +216,14 @@ func (m *Manager) Create(nodeID, userID uuid.UUID, kind string, params json.RawM
 		if m.ShellPerNode > 0 && countByNodeLocked(m.sessions, nodeID, proto.KindShell) >= m.ShellPerNode {
 			m.mu.Unlock()
 			return nil, proto.Err(409, proto.CodeSessionLimited, "shell session limit reached")
+		}
+	}
+	if kind == proto.KindComputerUse {
+		// 每节点并发上限（默认 2）：CU 引擎 = 用户会话内 UIA 进程，
+		// 超发只徒增 spawn/枚举开销；锁内判定防超发。
+		if m.CuPerNode > 0 && countByNodeLocked(m.sessions, nodeID, proto.KindComputerUse) >= m.CuPerNode {
+			m.mu.Unlock()
+			return nil, proto.Err(409, proto.CodeSessionLimited, "computer-use session limit reached")
 		}
 	}
 	if kind == proto.KindDesktop {
@@ -203,10 +237,10 @@ func (m *Manager) Create(nodeID, userID uuid.UUID, kind string, params json.RawM
 	}
 	m.sessions[s.ID] = s
 	var res CreateResult
-	if kind == proto.KindDesktop {
+	if kind == proto.KindDesktop && allowDesktopLease {
 		// per-node lease 仲裁（spec §11.1）：RTV 后 lease 为 server 侧簿记
 		// （relay 的 input 门控按 desktopLeases 表判定持有会话），不再
-		// 写入 agent params——agent 不感知输入权限。
+		// 写入 agent params——agent 不感知输入权限。viewer 只读会话跳过授予。
 		if leaseID, ok := m.grantDesktopLeaseLocked(s, time.Now()); ok {
 			res.LeaseGranted, res.LeaseID = true, leaseID
 		}
@@ -503,6 +537,7 @@ func (m *Manager) MarkRelayRouted(sessionID string) {
 	}
 	s.relayRouted = true
 	s.glued = true // 双腿在外粘合：主站不再期待 attach
+	s.lastActivity.Store(time.Now().UnixNano())
 	if s.ttl != nil {
 		s.ttl.Stop()
 	}
@@ -623,7 +658,10 @@ func (m *Manager) sweep(now time.Time) {
 	}
 	for id, s := range m.sessions {
 		switch s.Kind {
-		case proto.KindShell:
+		case proto.KindShell, proto.KindComputerUse:
+			// CU 与 shell 同款 idle/max-lifetime 治理(2026-11-13 审查:
+			// Create 快照了治理参数但 sweep 漏扫,双腿静默会话永不回收,
+			// 白占每节点 2 个配额并钉住节点侧 UIA 引擎)。
 			if s.maxLifetime > 0 && now.Sub(s.startedAt) > s.maxLifetime {
 				expire = append(expire, expiration{id, "max-lifetime"})
 				continue
@@ -634,6 +672,14 @@ func (m *Manager) sweep(now time.Time) {
 		case proto.KindDesktop:
 			if s.idleTimeout > 0 && now.Sub(time.Unix(0, s.lastActivity.Load())) > s.idleTimeout {
 				expire = append(expire, expiration{id, "idle-timeout"})
+			}
+		default:
+			// relay 路由的非长会话（exec/file/tunnel）已停掉 Opening TTL：
+			// 依赖 relay 10s 周期 ActiveSids 续活；若终局上报因断控丢失，
+			// 超 RelayOrphanTimeout 未触碰即兜底回收，防止会话表永久泄漏。
+			if s.relayRouted && m.RelayOrphanTimeout > 0 &&
+				now.Sub(time.Unix(0, s.lastActivity.Load())) > m.RelayOrphanTimeout {
+				expire = append(expire, expiration{id, "relay-orphan"})
 			}
 		}
 	}
@@ -685,6 +731,49 @@ func (m *Manager) SessionsOf(nodeID uuid.UUID, kind string) []*Session {
 		}
 	}
 	return out
+}
+
+// ActiveSessionInfo 活跃会话快照条目（管理端 /api/admin/sessions 观测与强杀用）。
+type ActiveSessionInfo struct {
+	ID           string
+	Kind         string
+	NodeID       uuid.UUID
+	UserID       uuid.UUID
+	StartedAt    time.Time
+	LastActivity time.Time
+	RelayRouted  bool
+}
+
+// ListActive 返回当前所有在服会话快照（锁内拷贝，外部只读）。
+func (m *Manager) ListActive() []ActiveSessionInfo {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]ActiveSessionInfo, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		lastNs := s.lastActivity.Load()
+		var lastAt time.Time
+		if lastNs > 0 {
+			lastAt = time.Unix(0, lastNs).UTC()
+		}
+		out = append(out, ActiveSessionInfo{
+			ID:           s.ID,
+			Kind:         s.Kind,
+			NodeID:       s.NodeID,
+			UserID:       s.UserID,
+			StartedAt:    s.startedAt.UTC(),
+			LastActivity: lastAt,
+			RelayRouted:  s.relayRouted,
+		})
+	}
+	return out
+}
+
+// Has 判断指定会话 ID 当前是否仍在会话表中。
+func (m *Manager) Has(sessionID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.sessions[sessionID]
+	return ok
 }
 
 // touch 更新会话活跃时间（测试/内部助手；pump 的每帧更新走同一 atomic 字段）。

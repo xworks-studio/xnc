@@ -58,6 +58,13 @@ const (
 	// xnc-core 的令牌语义进程创建)。
 	MsgCreateShell uint16 = 0x0120
 	MsgKillShell   uint16 = 0x0121
+	// MsgStartTool / MsgStopTool(2026-11-13 computer-use 设计 §6.1):
+	// 经 spawn 桥以用户令牌拉起/终止 xnc-uia(UIA 引擎)。语义镜像
+	// CREATE_SHELL 子集:请求 [u32 wts][u8 token_kind],响应同
+	// [u32 pid][u16 nameLen][pipeName][32B secret];CU 固定 token_kind=0
+	// 用户令牌(UIA 客户端必须在目标用户会话内)。
+	MsgStartTool uint16 = 0x0130
+	MsgStopTool  uint16 = 0x0131
 )
 
 // WTSActiveConsole 是 0x0120 wts 字段的哨兵值:调用方(agent)没有 wts

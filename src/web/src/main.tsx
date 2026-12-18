@@ -11,6 +11,8 @@ import Nodes from "./pages/Nodes";
 import NodeDetail from "./pages/NodeDetail";
 import Terminal from "./pages/Terminal";
 import Users from "./pages/Users";
+import Audit from "./pages/Audit";
+import Releases from "./pages/Releases";
 import Profile from "./pages/Profile";
 import Monitor from "./pages/Monitor";
 import DesktopLive from "./pages/DesktopLive";
@@ -37,6 +39,8 @@ createRoot(document.getElementById("root")!).render(
             <Route path="/nodes/:id" element={<NodeDetail />} />
             <Route path="/terminal/:id" element={<Terminal />} />
             <Route path="/users" element={<Users />} />
+            <Route path="/audit" element={<Audit />} />
+            <Route path="/releases" element={<Releases />} />
             <Route path="/profile" element={<Profile />} />
             <Route path="/monitor" element={<Monitor />} />
           </Route>

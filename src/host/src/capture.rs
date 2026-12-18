@@ -127,15 +127,11 @@ impl ScreenCapturer {
         }
         let mut displays = Display::all()?;
         if displays.is_empty() {
-            // 枚举无输出：显示器可能睡着——唤醒后重试一轮（Sunshine
-            // display_base.cpp:550-555 同款；调用线程已持有保活态，
-            // 这里单次 ES_DISPLAY_REQUIRED 立即触发上电）。
+            // 枚举无输出：显示器可能睡着——单次唤醒后重试一轮（Sunshine
+            // display_base.cpp:550-555 同款；不带 ES_CONTINUOUS，避免在无
+            // viewer 时意外持久化锁屏态）。
             tracing::warn!("no display found; powering on display and retrying");
-            unsafe {
-                winapi::um::winbase::SetThreadExecutionState(
-                    winapi::um::winnt::ES_CONTINUOUS | winapi::um::winnt::ES_DISPLAY_REQUIRED,
-                );
-            }
+            crate::keepalive::wake_display_once();
             std::thread::sleep(Duration::from_millis(500));
             displays = Display::all()?;
         }

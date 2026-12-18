@@ -67,3 +67,70 @@ export interface DesktopCandidate {
   region?: string; // 区域标签（embedded = 主站内嵌）
   displayHost?: string; // relay 域名（server 取其 sdata 端点标注；仅展示用，连接仍走 host 裸 IP）
 }
+
+/** 通用会话启动响应（POST /api/nodes/{id}/{shell,exec,files/upload,files/download} 202）。 */
+export interface SessionStartResponse {
+  sessionId: string;
+  token: string;
+  expiresAt: string;
+  /** 相对路径（/api/session/{id}?token=...）或 relay 绝对 wss:// 地址。 */
+  websocketUrl: string;
+}
+
+/** GET /api/audit 行 DTO（admin-only）。 */
+export interface AuditEntryDTO {
+  id: number;
+  user_id: string | null;
+  user_email: string | null;
+  cluster_id: string | null;
+  node_id: string | null;
+  node_name: string | null;
+  action: string;
+  session_id: string;
+  metadata: Record<string, unknown> | null;
+  created_at: string;
+}
+
+/** GET /api/admin/releases 行 DTO（admin-only）。 */
+export interface ReleaseDTO {
+  id: string;
+  version: string;
+  notes: string;
+  channel: string;
+  createdAt: string;
+}
+
+/** relay 端点描述（endpoints 字段元素）。 */
+export interface RelayEndpointDesc {
+  transport: string;
+  host: string;
+  port: number;
+  path?: string;
+}
+
+/** GET /api/admin/relays 行 DTO（admin-only）。 */
+export interface AdminRelayDTO {
+  id: string;
+  pubkey: string;
+  region: string;
+  endpoints: RelayEndpointDesc[] | null;
+  maxSessions: number;
+  maxMbpsOut: number;
+  version: string;
+  status: string;
+  createdAt: string;
+  lastSeenAt: string;
+}
+
+/** GET /api/admin/sessions 行 DTO（admin-only）。 */
+export interface AdminSessionDTO {
+  id: string;
+  kind: string;
+  node_id: string;
+  node_name: string;
+  user_id: string;
+  user_email: string;
+  started_at: string;
+  last_activity: string;
+  relay_routed: boolean;
+}

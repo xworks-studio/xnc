@@ -78,10 +78,14 @@ func TestMemberManagement(t *testing.T) {
 	assert.Equal(t, "admin@t.local", members[0]["email"])
 	assert.Equal(t, "owner", members[0]["role"])
 
-	// 非 owner（普通用户）添加 → 403
+	// 非成员添加 → 404（统一防枚举，隐藏 cluster 存在性）
 	resp2 := doJSON(t, srv.URL, "POST", "/api/clusters/"+cluster+"/members", opTok,
 		`{"user_id":"`+viewID+`","role":"viewer"}`)
-	assert.Equal(t, 403, resp2.StatusCode)
+	assert.Equal(t, 404, resp2.StatusCode)
+
+	// personal 集群保护：禁止添加外部 owner → 400
+	assert.Equal(t, 400, doJSON(t, srv.URL, "POST", "/api/clusters/"+cluster+"/members", admin,
+		`{"user_id":"`+extraID+`","role":"owner"}`).StatusCode)
 
 	// owner 添加 operator → 201
 	resp3 := doJSON(t, srv.URL, "POST", "/api/clusters/"+cluster+"/members", admin,
@@ -144,12 +148,17 @@ func TestMemberManagement(t *testing.T) {
 	require.NoError(t, decodeJSON(resp12.Body, &members3))
 	assert.Len(t, members3, 2)
 
-	// 加回第二个 owner 后可移除（非唯一 owner）
-	resp13 := doJSON(t, srv.URL, "POST", "/api/clusters/"+cluster+"/members", admin,
+	// 成员自助退组（DELETE .../members/me）：operator 可随时退出 → 204
+	assert.Equal(t, 204, doJSON(t, srv.URL, "DELETE",
+		"/api/clusters/"+cluster+"/members/me", opTok, "").StatusCode)
+
+	// 非 personal 团队集群：加回第二个 owner 后可移除原 owner（非唯一 owner）
+	teamCluster := createOwnedCluster(t, srv, admin, "team-owners")
+	resp13 := doJSON(t, srv.URL, "POST", "/api/clusters/"+teamCluster+"/members", admin,
 		`{"user_id":"`+extraID+`","role":"owner"}`)
 	assert.Equal(t, 201, resp13.StatusCode)
 	resp14 := doJSON(t, srv.URL, "DELETE",
-		"/api/clusters/"+cluster+"/members/"+adminID, extraTok, "")
+		"/api/clusters/"+teamCluster+"/members/"+adminID, extraTok, "")
 	assert.Equal(t, 204, resp14.StatusCode)
 
 	// 审计：cluster.member.add（op operator / view viewer / extra owner）与 remove

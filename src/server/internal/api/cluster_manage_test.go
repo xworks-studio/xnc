@@ -69,7 +69,8 @@ func TestMemberEmailAndRole(t *testing.T) {
 	srv := httptest.NewServer(env.Router)
 	defer srv.Close()
 	admin := env.AdminToken(t)
-	cid := defaultClusterID(t, srv.URL, admin)
+	// 多 owner 升/降级语义在非 personal 团队集群上验证（personal 集群单 owner 守卫）。
+	cid := createOwnedCluster(t, srv, admin, "team-roles")
 
 	_, tok := createUserViaAPI(t, srv.URL, admin, "alice@t.local", "Alice")
 	// 按 email 添加为 operator → 201。

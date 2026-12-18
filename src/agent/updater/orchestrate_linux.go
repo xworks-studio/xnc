@@ -6,15 +6,19 @@
 // agent 进程终结，execInstaller 不再返回——语义对齐 Windows 安装器停服）。
 // 回滚双源：缓存/staging 的 from 版 tarball（Rollback 通用路径重装），
 // 或 install.sh 保留的版本目录（rollbackFallback 切链即回滚，秒级）。
-// 看门狗等价物：systemd Restart=always（进程级）+ StartupPendingCheck/
-// SelfCheck（版本级：pending 在而自报不符 → 回滚）。已知缺口（相对
-// Windows schtask）：新 agent 在 OnReady 前崩溃循环时依赖 pending 的
-// Deadline 过期语义，无独立的外部看门狗强杀——真机验证关注此形态。
+// 看门狗（三层兜底对齐 Windows spec §9.4）：
+//   1. 外部瞬态定时器：systemd-run 注册 xnc-rollback-watchdog.timer，触发时执行
+//      StateDir/watchdog.sh——若 update-pending.json 仍在，则校验 from 版本目录、
+//      原子切回 current 链接、落延迟审计 update-audit.json、清 pending 并重启服务
+//      （覆盖"新 agent 在 OnReady 前崩溃循环"的形态；无 systemd-run 环境告警降级）。
+//   2. 进程级：systemd Restart=always。
+//   3. 版本级：StartupPendingCheck（>24h 兜底/版本不一致）+ SelfCheck（OnReady 自检）。
 package updater
 
 import (
 	"archive/tar"
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -23,6 +27,13 @@ import (
 	"sort"
 	"strings"
 	"time"
+)
+
+const (
+	// linuxWatchdogUnit systemd 瞬态看门狗单元名（对应 .timer 与 .service）。
+	linuxWatchdogUnit = "xnc-rollback-watchdog"
+	// linuxWatchdogFile StateDir 内 Linux 看门狗 POSIX 脚本文件名。
+	linuxWatchdogFile = "watchdog.sh"
 )
 
 // 布局常量（与 deploy/linux/install.sh 共同契约）。var 形态供测试注入。
@@ -49,6 +60,42 @@ func systemctlActive() error {
 	return nil
 }
 
+// systemdRunWatchdog 调度一次性看门狗定时器缝（测试注入；生产走 systemd-run）。
+// delaySec 为距触发的秒数（≥1），scriptPath 为 StateDir/watchdog.sh。
+// 找不到 systemd-run（exec.ErrNotFound）或非 systemd 容器环境时由调用方告警降级。
+var systemdRunWatchdog = func(unit string, delaySec int, scriptPath string) error {
+	bin, err := exec.LookPath("systemd-run")
+	if err != nil {
+		return err
+	}
+	// 先清理同名残留瞬态单元，避免二次调度报 "Unit already exists"。
+	_ = exec.Command("systemctl", "stop", unit+".timer", unit+".service").Run()
+	_ = exec.Command("systemctl", "reset-failed", unit+".timer", unit+".service").Run()
+	args := []string{
+		"--unit=" + unit,
+		fmt.Sprintf("--on-active=%ds", delaySec),
+		"--timer-property=AccuracySec=5s",
+		"/bin/sh",
+		scriptPath,
+	}
+	out, err := exec.Command(bin, args...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("systemd-run %s: %w: %s", unit, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// systemdDeleteWatchdog 停止并重置瞬态看门狗定时器与服务单元缝（测试注入；
+// 生产走 systemctl）。
+var systemdDeleteWatchdog = func(unit string) error {
+	if _, err := exec.LookPath("systemctl"); err != nil {
+		return nil // 非 systemd 环境无单元可清
+	}
+	_ = exec.Command("systemctl", "stop", unit+".timer", unit+".service").Run()
+	_ = exec.Command("systemctl", "reset-failed", unit+".timer", unit+".service").Run()
+	return nil
+}
+
 // cacheInstallerName staging/缓存制品文件名（deploy/build-linux.ps1 产物名；
 // dev 频道镜像 Windows 的 -dev 后缀约定）。
 func cacheInstallerName(version, channel string) string {
@@ -66,8 +113,7 @@ func samePath(a, b string) (bool, error) {
 	return filepath.Clean(a) == filepath.Clean(b), nil
 }
 
-// platform 装配平台缝。看门狗 seam 为 no-op 成功：Linux 无 schtask 等价物，
-// 回滚兜底 = systemd Restart + StartupPendingCheck（见文件头注释）。
+// platform 装配平台缝（含 Linux systemd-run 外部回滚看门狗）。
 func (u *Updater) platform() {
 	if u.execInstaller == nil {
 		u.execInstaller = u.execTarballInstaller
@@ -76,10 +122,10 @@ func (u *Updater) platform() {
 		u.serviceHealthy = systemctlActive
 	}
 	if u.registerWatchdogTask == nil {
-		u.registerWatchdogTask = func(time.Time) error { return nil }
+		u.registerWatchdogTask = u.registerLinuxWatchdog
 	}
 	if u.deleteWatchdogTask == nil {
-		u.deleteWatchdogTask = func() {}
+		u.deleteWatchdogTask = u.deleteLinuxWatchdog
 	}
 	if u.rollbackReady == nil {
 		u.rollbackReady = versionDirRollbackReady
@@ -87,6 +133,166 @@ func (u *Updater) platform() {
 	if u.rollbackFallback == nil {
 		u.rollbackFallback = rollbackToVersionDir
 	}
+}
+
+// linuxWatchdogScriptPath StateDir 内看门狗脚本完整路径。
+func linuxWatchdogScriptPath(stateDir string) string {
+	return filepath.Join(stateDir, linuxWatchdogFile)
+}
+
+// registerLinuxWatchdog 写入 StateDir/watchdog.sh（0700）并经 systemd-run 注册
+// 一次性瞬态定时器。若宿主无 systemd-run（如非 systemd 容器），告警并优雅降级，
+// 不阻断更新编排。
+func (u *Updater) registerLinuxWatchdog(triggerAt time.Time) error {
+	script, err := writeLinuxWatchdogScript(u.StateDir)
+	if err != nil {
+		return fmt.Errorf("write linux watchdog script: %w", err)
+	}
+	delay := triggerAt.Sub(u.clock())
+	delaySec := int(delay.Round(time.Second) / time.Second)
+	if delaySec < 1 {
+		delaySec = 1
+	}
+	if err := systemdRunWatchdog(linuxWatchdogUnit, delaySec, script); err != nil {
+		if isSystemdUnavailable(err) {
+			u.log().Warn("update: systemd-run unavailable; continuing without external rollback watchdog",
+				"unit", linuxWatchdogUnit, "err", err)
+			return nil
+		}
+		return err
+	}
+	u.log().Info("update: linux rollback watchdog registered",
+		"unit", linuxWatchdogUnit, "delaySec", delaySec, "script", script,
+		"triggerAt", triggerAt.Format(time.RFC3339))
+	return nil
+}
+
+// deleteLinuxWatchdog 停止/重置瞬态看门狗单元并删除 StateDir/watchdog.sh
+// （清理失败仅记日志，不阻断自检收尾或回滚）。
+func (u *Updater) deleteLinuxWatchdog() {
+	if err := systemdDeleteWatchdog(linuxWatchdogUnit); err != nil {
+		u.log().Warn("update: linux watchdog delete failed (non-fatal)",
+			"unit", linuxWatchdogUnit, "err", err)
+	}
+	if u.StateDir == "" {
+		return
+	}
+	script := linuxWatchdogScriptPath(u.StateDir)
+	if err := os.Remove(script); err != nil && !errors.Is(err, os.ErrNotExist) {
+		u.log().Warn("update: remove linux watchdog script failed (non-fatal)",
+			"script", script, "err", err)
+	}
+}
+
+// isSystemdUnavailable 判断错误是否属于无 systemd / 非 systemd 容器环境。
+func isSystemdUnavailable(err error) bool {
+	if errors.Is(err, exec.ErrNotFound) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "system has not been booted with systemd") ||
+		strings.Contains(msg, "failed to connect to bus") ||
+		strings.Contains(msg, "failed to connect to system scope bus")
+}
+
+// writeLinuxWatchdogScript 原子写入 POSIX /bin/sh 回滚看门狗脚本（权限 0700，
+// 强制 LF 行尾以防跨平台编码问题）。
+func writeLinuxWatchdogScript(stateDir string) (string, error) {
+	script := linuxWatchdogScriptPath(stateDir)
+	content := renderLinuxWatchdogScript(stateDir, xncVersionsDir, xncCurrentLink, xncServiceUnit)
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		return "", err
+	}
+	tmp, err := os.CreateTemp(stateDir, linuxWatchdogFile+".tmp-*")
+	if err != nil {
+		return "", err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.WriteString(content); err != nil {
+		tmp.Close()
+		_ = os.Remove(tmpName)
+		return "", err
+	}
+	if err := tmp.Chmod(0o700); err != nil {
+		tmp.Close()
+		_ = os.Remove(tmpName)
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return "", err
+	}
+	if err := os.Rename(tmpName, script); err != nil {
+		_ = os.Remove(tmpName)
+		return "", err
+	}
+	return script, nil
+}
+
+// renderLinuxWatchdogScript 生成纯 POSIX /bin/sh 回滚看门狗脚本：
+// 1. 若 update-pending.json 已清除（新 agent 自检通过），直接退出 0；
+// 2. 从 update-pending.json 解析 from / to 版本；
+// 3. 校验 versions/<from>/bin/xnc-agent（或 versions/<from>/xnc-agent）存在；
+// 4. 原子切换 current 符号链接回 versions/<from>；
+// 5. 原子写入延迟回滚审计 update-audit.json（与 updater.go auditName 同构）；
+// 6. 删除 update-pending.json（防旧版重启后二次回滚）；
+// 7. 执行 systemctl restart xnc-agent。
+func renderLinuxWatchdogScript(stateDir, versionsDir, currentLink, serviceUnit string) string {
+	var b strings.Builder
+	b.WriteString("#!/bin/sh\n")
+	b.WriteString("set -eu\n\n")
+	b.WriteString("STATE_DIR='" + escapeSHSingleQuoted(stateDir) + "'\n")
+	b.WriteString("VERSIONS_DIR='" + escapeSHSingleQuoted(versionsDir) + "'\n")
+	b.WriteString("CURRENT_LINK='" + escapeSHSingleQuoted(currentLink) + "'\n")
+	b.WriteString("SERVICE_UNIT='" + escapeSHSingleQuoted(serviceUnit) + "'\n")
+	b.WriteString("PENDING=\"$STATE_DIR/" + pendingName + "\"\n")
+	b.WriteString("AUDIT=\"$STATE_DIR/" + auditName + "\"\n")
+	b.WriteString("LOG=\"$STATE_DIR/watchdog.log\"\n\n")
+	b.WriteString("log() {\n")
+	b.WriteString("    printf '%s %s\\n' \"$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo now)\" \"$*\" >> \"$LOG\" 2>/dev/null || true\n")
+	b.WriteString("}\n\n")
+	b.WriteString("if [ ! -f \"$PENDING\" ]; then\n")
+	b.WriteString("    log 'watchdog: no pending marker; nothing to do'\n")
+	b.WriteString("    exit 0\n")
+	b.WriteString("fi\n\n")
+	b.WriteString("parse_json_str() {\n")
+	b.WriteString("    key=\"$1\"\n")
+	b.WriteString("    tr '\\n\\r' '  ' < \"$PENDING\" | sed -n 's/.*\"'\"$key\"'\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p'\n")
+	b.WriteString("}\n\n")
+	b.WriteString("FROM_VER=\"$(parse_json_str from)\"\n")
+	b.WriteString("TO_VER=\"$(parse_json_str to)\"\n")
+	b.WriteString("case \"$FROM_VER\" in\n")
+	b.WriteString("    ''|'.'|'..'|*/*|*\\\\*|*\\\"*)\n")
+	b.WriteString("        log \"watchdog: invalid from version in pending: $FROM_VER\"\n")
+	b.WriteString("        exit 1\n")
+	b.WriteString("        ;;\n")
+	b.WriteString("esac\n")
+	b.WriteString("TO_VER=\"$(printf '%s' \"$TO_VER\" | tr -d '\"\\\\')\"\n\n")
+	b.WriteString("TARGET_DIR=\"$VERSIONS_DIR/$FROM_VER\"\n")
+	b.WriteString("if [ ! -f \"$TARGET_DIR/bin/xnc-agent\" ] && [ ! -f \"$TARGET_DIR/xnc-agent\" ]; then\n")
+	b.WriteString("    log \"watchdog: rollback target missing for $FROM_VER ($TARGET_DIR); keeping pending for backstop retry\"\n")
+	b.WriteString("    exit 1\n")
+	b.WriteString("fi\n\n")
+	b.WriteString("log \"watchdog: pending survived; rolling back $TO_VER -> $FROM_VER\"\n")
+	b.WriteString("TMP_LINK=\"${CURRENT_LINK}.watchdog.$$\"\n")
+	b.WriteString("rm -f \"$TMP_LINK\"\n")
+	b.WriteString("ln -s \"$TARGET_DIR\" \"$TMP_LINK\"\n")
+	b.WriteString("if ! mv -Tf \"$TMP_LINK\" \"$CURRENT_LINK\" 2>/dev/null; then\n")
+	b.WriteString("    rm -f \"$TMP_LINK\"\n")
+	b.WriteString("    ln -sfn \"$TARGET_DIR\" \"$CURRENT_LINK\"\n")
+	b.WriteString("fi\n\n")
+	b.WriteString("AUDIT_TMP=\"${AUDIT}.tmp.$$\"\n")
+	b.WriteString("printf '{\"event\":\"update_rollback\",\"from\":\"%s\",\"to\":\"%s\",\"reason\":\"watchdog deadline exceeded\"}\\n' \"$FROM_VER\" \"$TO_VER\" > \"$AUDIT_TMP\"\n")
+	b.WriteString("mv -f \"$AUDIT_TMP\" \"$AUDIT\"\n\n")
+	b.WriteString("rm -f \"$PENDING\"\n")
+	b.WriteString("log \"watchdog: switched current to $TARGET_DIR; restarting $SERVICE_UNIT\"\n")
+	b.WriteString("systemctl restart \"$SERVICE_UNIT\"\n")
+	return b.String()
+}
+
+// escapeSHSingleQuoted POSIX sh 单引号字符串转义（' → '\''）。
+func escapeSHSingleQuoted(s string) string {
+	return strings.ReplaceAll(s, "'", `'\''`)
 }
 
 // versionFromInstallerName 从缓存文件名提取版本（xnc-linux-amd64[-dev]-<ver>.tar.gz）。

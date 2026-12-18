@@ -138,7 +138,7 @@ func main() {
 	// 会话数据路由器（Stage B）：sdata 票据验签 + 双腿粘合泵。rid 经
 	// 闭包取（控制连接回填后才可用；空 = 拒绝接入）。Origin 白名单同
 	// WT/WS 腿（2026-09-14 修复：此前漏传，浏览器跨 host 腿恒 403）。
-	sessRouter := newSessionRouter(verifier, func() string { return srv.RelayID }, allowOrigins)
+	sessRouter := newSessionRouter(verifier, srv.RelayID, allowOrigins)
 
 	// 注册端点动态构建(2026-09-16):证书指纹经闭包实时取——轮转后控制
 	// 重连即向 server 重注册新指纹。--session-host 给出对外域名时,ws
@@ -152,7 +152,7 @@ func main() {
 	}
 	endpointsFn := func() []proto.EndpointDesc { return epCfg.build() }
 	if *httpAddr != "" {
-		startHTTPLeg(*httpAddr, *httpCert, *httpKey, srv, sessRouter)
+		startHTTPLeg(*httpAddr, *httpCert, *httpKey, srv, sessRouter, certs)
 	}
 
 	go controlLoop(ctx, *serverURL, relayID, pubHex, priv, endpointsFn,
@@ -166,7 +166,7 @@ func main() {
 // 本地口（生产由 caddy 前置终结 TLS）；--http-cert/--http-key 给出则直启
 // TLS。会话数据腿挂 /api/agent/session 与 /api/session/{sid}（sdata 票据
 // 即凭证，路径与主站同形——agent/CLI 对 URL 形态无假设）。
-func startHTTPLeg(addr, certFile, keyFile string, srv *rtv.Server, sessRouter *sessionRouter) {
+func startHTTPLeg(addr, certFile, keyFile string, srv *rtv.Server, sessRouter *sessionRouter, certs *certManager) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", srv.WSHandler())
 	mux.HandleFunc("/api/agent/session", sessRouter.AgentLegHandler())
@@ -174,6 +174,36 @@ func startHTTPLeg(addr, certFile, keyFile string, srv *rtv.Server, sessRouter *s
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
+	})
+	mux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
+		snap := srv.Hub.Snapshot()
+		hostCount, viewerCount := 0, 0
+		if hosts, ok := snap["hosts"].([]map[string]any); ok {
+			hostCount = len(hosts)
+			for _, h := range hosts {
+				if v, ok := h["viewers"].(int); ok {
+					viewerCount += v
+				}
+			}
+		}
+		dataSess := 0
+		if sessRouter != nil {
+			dataSess = len(sessRouter.ActiveSids())
+		}
+		certLeftSec := 0.0
+		if certs != nil {
+			certLeftSec = certs.expiresIn().Seconds()
+		}
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		fmt.Fprintf(w, "# HELP xnc_relay_hosts_connected Active desktop host QUIC connections.\n"+
+			"# TYPE xnc_relay_hosts_connected gauge\nxnc_relay_hosts_connected %d\n"+
+			"# HELP xnc_relay_viewers_connected Active desktop viewers.\n"+
+			"# TYPE xnc_relay_viewers_connected gauge\nxnc_relay_viewers_connected %d\n"+
+			"# HELP xnc_relay_data_sessions_active Active session-data WS sessions.\n"+
+			"# TYPE xnc_relay_data_sessions_active gauge\nxnc_relay_data_sessions_active %d\n"+
+			"# HELP xnc_relay_cert_expiry_seconds Seconds remaining before WT self-signed cert expires.\n"+
+			"# TYPE xnc_relay_cert_expiry_seconds gauge\nxnc_relay_cert_expiry_seconds %.0f\n",
+			hostCount, viewerCount, dataSess, certLeftSec)
 	})
 	srvHTTP := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
@@ -279,7 +309,7 @@ func controlSession(ctx context.Context, serverURL, relayID, pubHex string, priv
 		}
 		relayID = ch.RelayID // 首注册：持久化分配身份
 		saveRelayID(dataDir, relayID)
-		srv.RelayID = relayID
+		srv.SetRelayID(relayID)
 		log.Info("relay id assigned", "relayId", relayID)
 	}
 	sig := ed25519.Sign(priv, []byte(ch.Nonce))
@@ -305,10 +335,10 @@ func controlSession(ctx context.Context, serverURL, relayID, pubHex string, priv
 	// ③ 服务循环 + 心跳/统计上报。会话数据腿的终局上报（Stage B）与
 	// 活跃 sid 集均经本连接；断线即摘回调（控制连接是终局上报的唯一
 	// 通道，断线期终局丢弃——server 的 Opening/idle 兜底收）。
-	sessRouter.closed = func(cl proto.RelaySessionClosed) {
+	sessRouter.SetClosed(func(cl proto.RelaySessionClosed) {
 		_ = send(proto.Message{Type: proto.TypeRelaySessionClosed, Payload: mustJSON(cl)})
-	}
-	defer func() { sessRouter.closed = nil }()
+	})
+	defer sessRouter.SetClosed(nil)
 	stats := newStatsReporter(srv, sessRouter, func(st proto.RelayStats) {
 		_ = send(proto.Message{Type: proto.TypeRelayStats, Payload: mustJSON(st)})
 	})

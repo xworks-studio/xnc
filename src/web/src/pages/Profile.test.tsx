@@ -64,12 +64,16 @@ function setInputValue(el: HTMLInputElement, value: string) {
 
 describe("Profile", () => {
   it("saves display_name via PATCH /api/auth/me and updates auth state", async () => {
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       expect(String(input)).toContain("/api/auth/me");
-      return jsonRes({ user: { ...USER, display_name: "Renamed" } });
+      if (init?.method === "PATCH") {
+        return jsonRes({ user: { ...USER, display_name: "Renamed" } });
+      }
+      return jsonRes({ user: USER });
     });
     vi.stubGlobal("fetch", fetchMock);
     await renderProfile();
+    fetchMock.mockClear();
 
     const input = container!.querySelector('input[name="display_name"]') as HTMLInputElement;
     await act(async () => {
@@ -89,9 +93,10 @@ describe("Profile", () => {
   });
 
   it("blocks password submit when confirm mismatches (no request)", async () => {
-    const fetchMock = vi.fn();
+    const fetchMock = vi.fn(async () => jsonRes({ user: USER }));
     vi.stubGlobal("fetch", fetchMock);
     await renderProfile();
+    fetchMock.mockClear();
 
     const set = (name: string, value: string) => {
       const el = container!.querySelector(`input[name="${name}"]`) as HTMLInputElement;
@@ -110,6 +115,40 @@ describe("Profile", () => {
     await act(async () => {});
     expect(fetchMock).not.toHaveBeenCalled();
     expect(container!.textContent).toContain("do not match");
+  });
+
+  it("revokes all sessions after confirmation modal via POST /api/auth/revoke-sessions", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes("/api/auth/revoke-sessions")) {
+        return new Response(null, { status: 204 });
+      }
+      return jsonRes({ user: USER });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    await renderProfile();
+    fetchMock.mockClear();
+
+    const trigger = [...container!.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Sign out all devices"),
+    )!;
+    expect(trigger).toBeTruthy();
+    await act(async () => {
+      trigger.click();
+    });
+    const confirmBtn = [...container!.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Confirm sign out"),
+    )!;
+    expect(confirmBtn).toBeTruthy();
+    await act(async () => {
+      confirmBtn.click();
+    });
+    await act(async () => {});
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/auth/revoke-sessions",
+      expect.objectContaining({ method: "POST" }),
+    );
+    expect(localStorage.getItem("xnc_token")).toBeNull();
   });
 
   it("shows server error on password change failure", async () => {

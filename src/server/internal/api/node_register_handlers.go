@@ -28,37 +28,18 @@ type registerReq struct {
 	Platform     string  `json:"platform"` // windows|linux（0007；空按 windows）
 }
 
-// userRegisterNode 处理 POST /api/clusters/{id}/nodes/register（spec §6.4）：
-// 用户 JWT + cluster 成员关系（任一角色，与 listMembers 的成员判定同一查询）
-// 授权的节点注册——语义等价于服务端在同一事务内"铸造并消费"一次性 enrollment
-// token：复用 enrollNode 落库路径（machineId 幂等去重、公钥绑定、节点名唯一
-// 化、NodeID 分配），audit 记 register {userId, clusterId}（取代 token 创建+
-// 使用两条审计的拼接）。
-//
-// 同 cluster 同 machineId 异 key → adopt（controller 批准设计）：201 复用既有
-// 节点行（同 nodeId、name 不变），重绑 public_key 并刷新机器字段，双审计
-// register + node_adopt；旧 key 的在线控制连接随 adopt 逐出（先于响应返回，
-// 防其继续收 SESSION_OPEN 或断开时回写状态）。安全边界：同 cluster 成员即可
-// adopt——与注册新节点同一信任域（machineId 冲突即说明是同一台机器重装后换
-// key）；跨 cluster 冲突不走 adopt（不同信任域），须管理端先删除原注册项
-// （见 409 分支）。
-//
-//	成员（viewer 亦可）→ 201 {nodeId, clusterId, name}（幂等/adopt 复用同款 201）
-//	非成员 → 403 FORBIDDEN（spec 明示 403，不走 404 隐藏 cluster 存在性）
-//	404 CLUSTER_NOT_FOUND / 400 缺参、坏公钥或携带 token 字段
-//	409 MACHINE_ID_CONFLICT：machineId 已注册于其他 cluster（message 含冲突
-//	cluster 名，CLI 据此提示 --force 或管理端处理）
+// userRegisterNode 处理 POST /api/clusters/{id}/nodes/register（spec §6.4 +
+// RBAC 校准）：用户 JWT + cluster 角色门禁授权的节点注册：
+//   - 非成员 → 404 CLUSTER_NOT_FOUND（统一防枚举）
+//   - viewer → 403 FORBIDDEN（只读角色不可注册资产或覆盖公钥）
+//   - operator → 允许注册新节点与幂等重注册；同 cluster 异 key 的 adopt 接管 → 403
+//   - owner → 允许注册新节点、幂等重注册与同 cluster adopt（重绑公钥 + 逐出旧连接）
+//   - 409 MACHINE_ID_CONFLICT：machineId 已注册于其他 cluster
 func (h *handlers) userRegisterNode(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFrom(r.Context())
-	c, apiErr := h.resolveCluster(r, chi.URLParam(r, "id"))
+	c, role, apiErr := h.authorizeClusterRole(r, chi.URLParam(r, "id"), "operator")
 	if apiErr != nil {
 		respondError(w, apiErr)
-		return
-	}
-	// 与 listMembers 同一成员判定（GetMemberRole）：任一角色可通过；无行即非成员。
-	if _, err := h.st.Q().GetMemberRole(r.Context(), sqlc.GetMemberRoleParams{
-		ClusterID: c.ID, UserID: u.ID}); err != nil {
-		respondError(w, proto.Err(403, proto.CodeForbidden, "cluster membership required"))
 		return
 	}
 	var req registerReq
@@ -88,12 +69,13 @@ func (h *handlers) userRegisterNode(w http.ResponseWriter, r *http.Request) {
 			"machineId already registered in cluster "+strconv.Quote(name)))
 		return
 	}
-	// allowAdopt=true：同 cluster 异 key → adopt（见上方注释；token 路径不开启）。
+	// allowAdopt 仅限 owner：覆写已有节点公钥并踢出旧在线连接属高危资产接管。
+	allowAdopt := role == "owner"
 	node, apiErr := h.enrollNode(r.Context(), c.ID, enrollReq{
 		Hostname: req.Hostname, MachineID: req.MachineID,
 		OSVersion: req.OSVersion, AgentVersion: req.AgentVersion,
 		PublicKey: req.PublicKey, Platform: req.Platform,
-	}, nil, true, "register", u.ID)
+	}, nil, allowAdopt, "register", u.ID)
 	if apiErr != nil {
 		respondError(w, apiErr)
 		return

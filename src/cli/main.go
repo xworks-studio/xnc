@@ -102,12 +102,14 @@ Exit codes:
 		// Core operations
 		newExecCmd(), newRunCmd(), newShellCmd(),
 		newUploadCmd(), newDownloadCmd(),
-		newScreenCmd(), newRdpCmd(),
+		newScreenCmd(), newRdpCmd(), newCUCmd(),
 		// Node & cluster management
 		newNodeCmd(), newClusterCmd(), newTokenCmd(),
 		// Auth & info
 		newLoginCmd(), newLogoutCmd(), newRegisterCmd(), newDeregisterCmd(),
-		newWhoamiCmd(), newStatusCmd(), newVersionCmd(),
+		newWhoamiCmd(), newStatusCmd(), newVersionCmd(), newDoctorCmd(),
+		// AI & automation integration
+		newMCPCmd(),
 		// Local machine control
 		newDisplayCmd(), newIddHoldCmd(), newIddProbeCmd(),
 		// Admin & maintenance

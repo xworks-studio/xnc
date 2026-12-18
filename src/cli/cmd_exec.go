@@ -11,6 +11,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -196,23 +197,23 @@ func checkExecTimeout(cmd *cobra.Command, timeout int) error {
 	return nil
 }
 
-// runSession drives the shared kind=exec flow:
-// POST body → dial the session WS → stream binary frames live while
-// accumulating them → capture the EXEC_RESULT terminal frame → print the
-// envelope → map to the process exit code (passthrough).
-func runSession(cl *Client, ref nodeRef, body map[string]any, cmd *cobra.Command) error {
+// execOnNode 执行远端 exec 会话（POST /exec → 拨 WS → 收集流帧与终态
+// EXEC_RESULT）；可供 CLI runSession 与 MCP server 复用。onStdout/onStderr
+// 非 nil 时同步回调增量输出。
+func execOnNode(ctx context.Context, cl *Client, ref nodeRef, body map[string]any,
+	onStdout, onStderr func([]byte)) (execOutcome, *proto.APIError) {
 	var created struct {
 		SessionID    string `json:"sessionId"`
 		Token        string `json:"token"`
 		WebsocketURL string `json:"websocketUrl"`
 	}
 	if e := cl.Do("POST", "/api/nodes/"+url.PathEscape(ref.ID)+"/exec", body, &created); e != nil {
-		return failAPI(cmd, e)
+		return execOutcome{}, e
 	}
 
 	ws, err := dialSession(cl.Base, created.WebsocketURL)
 	if err != nil {
-		return failAPI(cmd, proto.Err(0, "NETWORK", err.Error()))
+		return execOutcome{}, proto.Err(0, "NETWORK", err.Error())
 	}
 	defer ws.CloseNow()
 
@@ -221,7 +222,6 @@ func runSession(cl *Client, ref nodeRef, body map[string]any, cmd *cobra.Command
 		label = ref.ID
 	}
 	out := execOutcome{node: label}
-	ctx := cmd.Context()
 	for {
 		kind, data, err := readWS(ctx, ws)
 		if err != nil {
@@ -233,13 +233,13 @@ func runSession(cl *Client, ref nodeRef, body map[string]any, cmd *cobra.Command
 				continue
 			}
 			if data[0] == frameStdout {
-				if !jsonOut(cmd) {
-					os.Stdout.Write(data[1:])
+				if onStdout != nil {
+					onStdout(data[1:])
 				}
 				out.stdout.Write(data[1:])
 			} else {
-				if !jsonOut(cmd) {
-					os.Stderr.Write(data[1:])
+				if onStderr != nil {
+					onStderr(data[1:])
 				}
 				out.stderr.Write(data[1:])
 			}
@@ -255,6 +255,23 @@ func runSession(cl *Client, ref nodeRef, body map[string]any, cmd *cobra.Command
 				out.gotResult = true
 			}
 		}
+	}
+	return out, nil
+}
+
+// runSession drives the shared kind=exec flow:
+// POST body → dial the session WS → stream binary frames live while
+// accumulating them → capture the EXEC_RESULT terminal frame → print the
+// envelope → map to the process exit code (passthrough).
+func runSession(cl *Client, ref nodeRef, body map[string]any, cmd *cobra.Command) error {
+	var onStdout, onStderr func([]byte)
+	if !jsonOut(cmd) {
+		onStdout = func(b []byte) { _, _ = os.Stdout.Write(b) }
+		onStderr = func(b []byte) { _, _ = os.Stderr.Write(b) }
+	}
+	out, apiErr := execOnNode(cmd.Context(), cl, ref, body, onStdout, onStderr)
+	if apiErr != nil {
+		return failAPI(cmd, apiErr)
 	}
 
 	if !out.gotResult {

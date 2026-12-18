@@ -28,7 +28,8 @@ func newRBACFixture(t *testing.T) *rbacFixture {
 	srv := httptest.NewServer(env.Router)
 	t.Cleanup(srv.Close)
 	admin := env.AdminToken(t)
-	cluster := defaultClusterID(t, srv.URL, admin)
+	// 使用非 personal 团队集群以允许添加非 admin owner 验证 role 判定。
+	cluster := createOwnedCluster(t, srv, admin, "rbac-team")
 
 	// owner 用非 admin 用户（admin 本就是 owner），证明判的是 role 而非 is-admin。
 	ownerID, ownerTok := createUserViaAPI(t, srv.URL, admin, "rbac-owner@t.local", "Owner")
@@ -44,7 +45,7 @@ func newRBACFixture(t *testing.T) *rbacFixture {
 		require.Equal(t, 201, resp.StatusCode, "add member "+m.role)
 	}
 
-	nodeID := env.EnrollNode(t, "RBAC-F1", "mid-rbac-f1")
+	nodeID := enrollMachine(t, srv, admin, cluster, "RBAC-F1", "mid-rbac-f1")
 	_ = dialControl(t, env, nodeID)
 	return &rbacFixture{
 		env: env, srv: srv, nodeID: nodeID,

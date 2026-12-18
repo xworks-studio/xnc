@@ -22,27 +22,10 @@ import (
 )
 
 // authorizeClusterOwner 校验用户是目标 cluster（UUID 或 name）的 owner。
+// 统一委托 authorizeClusterRole：非成员返回 404 隐藏存在性，非 owner 成员返回 403。
 func (h *handlers) authorizeClusterOwner(r *http.Request, idOrName string) (sqlc.Cluster, *proto.APIError) {
-	u := auth.UserFrom(r.Context())
-	var c sqlc.Cluster
-	var err error
-	if pid, perr := uuid.Parse(idOrName); perr == nil {
-		c, err = h.st.Q().GetClusterByID(r.Context(), pid)
-	} else {
-		c, err = h.st.Q().GetClusterByName(r.Context(), idOrName)
-	}
-	if err != nil {
-		return c, proto.Err(404, proto.CodeClusterNotFound, "cluster not found")
-	}
-	member, merr := h.st.Pool().Query(r.Context(),
-		`SELECT 1 FROM cluster_members WHERE cluster_id=$1 AND user_id=$2 AND role='owner'`,
-		c.ID, u.ID)
-	if merr != nil || !member.Next() {
-		member.Close()
-		return c, proto.Err(403, proto.CodeForbidden, "owner role required")
-	}
-	member.Close()
-	return c, nil
+	c, _, apiErr := h.authorizeClusterRole(r, idOrName, "owner")
+	return c, apiErr
 }
 
 func (h *handlers) createEnrollToken(w http.ResponseWriter, r *http.Request) {
@@ -148,6 +131,12 @@ func (h *handlers) enrollNode(ctx context.Context, clusterID uuid.UUID, req enro
 		// 409。adopt 双审计（同事务）：常规注册审计（如常）+ node_adopt（显式
 		// 可查的身份重绑记录）。
 		if !allowAdopt {
+			// JWT 注册路径（tokenID == nil）由 operator 发起异 key 接管 → 明确 403；
+			// enrollment token 路径不允许身份接管 → 维持 409 NODE_ALREADY_ENROLLED。
+			if tokenID == nil {
+				return sqlc.Node{}, proto.Err(403, proto.CodeForbidden,
+					"owner role required to adopt existing node identity")
+			}
 			return sqlc.Node{}, proto.Err(409, proto.CodeNodeAlreadyEnrolled,
 				"machine already enrolled with a different key")
 		}
@@ -245,6 +234,10 @@ func respondEnrolled(w http.ResponseWriter, node sqlc.Node) {
 // 节点注册——token 查验/过期判定后走共用落库事务 enrollNode（token 在事务内
 // 幂等检查之后消费，幂等复用不烧 token）。
 func (h *handlers) agentEnroll(w http.ResponseWriter, r *http.Request) {
+	if !h.enrollIPLimit.Allow(clientIP(r)) {
+		respondError(w, proto.Err(429, "RATE_LIMITED", "too many enrollment attempts"))
+		return
+	}
 	var req enrollReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		respondError(w, proto.Err(400, proto.CodeInternal, "bad request"))

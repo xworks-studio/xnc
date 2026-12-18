@@ -22,6 +22,7 @@ type Config struct {
 	ShellPerNode       int           // XNC_SHELL_PER_NODE，默认 10，0 = 不限
 	ShellIdleTimeout   time.Duration // XNC_SHELL_IDLE，默认 30m，0 = 不限
 	ShellMaxLifetime   time.Duration // XNC_SHELL_MAX，默认 8h，0 = 不限
+	CuPerNode          int           // XNC_CU_PER_NODE，computer-use 并发上限，默认 2，0 = 不限
 
 	// —— RTV 桌面中继（2026-09-08 重构，替代 TURN/WebRTC 面）。
 	// RTVEmbedded（XNC_RTV_EMBEDDED，默认 false，2026-09-11 主站缩减决策）：
@@ -76,6 +77,10 @@ type Config struct {
 	InstallerSyncRepo     string        // XNC_INSTALLER_SYNC_REPO，默认 xworks-studio/xnc；空 = 关闭同步
 	InstallerSyncInterval time.Duration // XNC_INSTALLER_SYNC_INTERVAL，默认 5m，下限 1m（保护 API 配额）
 	GitHubToken           string        // XNC_GITHUB_TOKEN，可选：匿名 60 req/h 已足够，防限额/私有库时配置
+
+	// RateLimitEnabled（XNC_RATE_LIMIT，生产 Load() 默认 true；零值 Config{}
+	// 测试默认 false，免高频单测误触）：保护 /api/auth/login 与 /api/agent/enroll。
+	RateLimitEnabled bool
 }
 
 func Load() (Config, error) {
@@ -91,6 +96,7 @@ func Load() (Config, error) {
 		ShellPerNode:          envInt("XNC_SHELL_PER_NODE", 10),
 		ShellIdleTimeout:      envDur("XNC_SHELL_IDLE", 30*time.Minute),
 		ShellMaxLifetime:      envDur("XNC_SHELL_MAX", 8*time.Hour),
+		CuPerNode:             envInt("XNC_CU_PER_NODE", 2),
 		RTVEmbedded:           envBool("XNC_RTV_EMBEDDED", false),
 		RTVStreamEndpoint:     env("XNC_RTV_ENDPOINT", ""),
 		RTVHostAddr:           env("XNC_RTV_HOST_ADDR", ":4433"),
@@ -107,6 +113,7 @@ func Load() (Config, error) {
 		InstallerSyncRepo:     env("XNC_INSTALLER_SYNC_REPO", "xworks-studio/xnc"),
 		InstallerSyncInterval: envDur("XNC_INSTALLER_SYNC_INTERVAL", 5*time.Minute),
 		GitHubToken:           os.Getenv("XNC_GITHUB_TOKEN"),
+		RateLimitEnabled:      envBool("XNC_RATE_LIMIT", true),
 	}
 	if c.DatabaseURL == "" {
 		return c, fmt.Errorf("XNC_DATABASE_URL is required")

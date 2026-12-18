@@ -60,17 +60,17 @@ func TestUserNodeRegister(t *testing.T) {
 	require.NoError(t, decodeJSON(resp.Body, &nf))
 	assert.Equal(t, "CLUSTER_NOT_FOUND", nf.Error.Code)
 
-	// 3. 非成员 → 403 FORBIDDEN（spec §6.4 明示 403，不走 404 隐藏）
+	// 3. 非成员 → 404 CLUSTER_NOT_FOUND（统一防枚举，隐藏集群存在性）
 	_, outsiderTok := createUserViaAPI(t, srv.URL, admin, "outsider@t.local", "Outsider")
 	resp = register(outsiderTok, cluster, registerBody("OUT-01", "reg-mid-out", pubB64))
-	require.Equal(t, 403, resp.StatusCode)
+	require.Equal(t, 404, resp.StatusCode)
 	var fb struct {
 		Error struct {
 			Code string `json:"code"`
 		} `json:"error"`
 	}
 	require.NoError(t, decodeJSON(resp.Body, &fb))
-	assert.Equal(t, "FORBIDDEN", fb.Error.Code)
+	assert.Equal(t, "CLUSTER_NOT_FOUND", fb.Error.Code)
 
 	// 4. 成员注册成功 → 201 {nodeId, clusterId, name}
 	resp = register(admin, cluster, registerBody("WEB-01", "reg-mid-1", pubB64))
@@ -108,12 +108,22 @@ func TestUserNodeRegister(t *testing.T) {
 		`SELECT count(*) FROM audit_logs WHERE action='register'`).Scan(&nReg))
 	assert.Equal(t, 1, nReg)
 
-	// 7. viewer 成员亦可注册（任一成员，非 admin-only）
+	// 7. RBAC 收紧：viewer 只读角色不可注册（403）；operator 可注册新节点（201），
+	// 但对已有节点异 key adopt 接管仍须 owner（operator → 403）。
 	viewID, viewTok := createUserViaAPI(t, srv.URL, admin, "viewer@t.local", "Viewer")
 	require.Equal(t, 201, doJSON(t, srv.URL, "POST", "/api/clusters/"+cluster+"/members",
 		admin, `{"user_id":"`+viewID+`","role":"viewer"}`).StatusCode)
-	assert.Equal(t, 201, register(viewTok, cluster,
+	assert.Equal(t, 403, register(viewTok, cluster,
 		registerBody("VIEW-01", "reg-mid-view", pubB64)).StatusCode)
+
+	opID, opTok := createUserViaAPI(t, srv.URL, admin, "reg-op@t.local", "RegOp")
+	require.Equal(t, 201, doJSON(t, srv.URL, "POST", "/api/clusters/"+cluster+"/members",
+		admin, `{"user_id":"`+opID+`","role":"operator"}`).StatusCode)
+	assert.Equal(t, 201, register(opTok, cluster,
+		registerBody("OP-01", "reg-mid-op", pubB64)).StatusCode)
+	pubOpAdopt, _, _ := ed25519.GenerateKey(nil)
+	assert.Equal(t, 403, register(opTok, cluster,
+		registerBody("WEB-01", "reg-mid-1", base64.StdEncoding.EncodeToString(pubOpAdopt))).StatusCode)
 
 	// 8. 请求体含 token 字段 → 400（两条注册路径不得混用；空 token 同拒）
 	assert.Equal(t, 400, register(admin, cluster,

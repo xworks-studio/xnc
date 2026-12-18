@@ -36,6 +36,13 @@ func ExitCode(e *proto.APIError) int {
 		return exitMissing
 	case "NETWORK":
 		return exitNet
+	case proto.CuCodeStaleRef, proto.CuCodePasswordField, proto.CuCodePatternUnsupported,
+		proto.CuCodeNoFocus, proto.CuCodeGlobalDisabled, proto.CuCodeHighIntegrity,
+		proto.CuCodeEngineOffline, proto.CuCodeUnsupported, proto.CuCodeBadRequest,
+		proto.CuCodeNotFound, proto.CuCodeNoActiveSession, proto.CuCodeSessionMismatch:
+		// CU_* 节点侧拒绝码:对齐 exec 的"节点拒绝"档(247)——
+		// UNSUPPORTED/OFFLINE/NO_ACTIVE_SESSION 本质是节点能力/状态拒绝。')
+		return exitRejected
 	case "USAGE":
 		return exitUsage // client-side validation error（upload 超限等）
 	default:

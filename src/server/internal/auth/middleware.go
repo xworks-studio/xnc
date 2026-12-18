@@ -23,7 +23,7 @@ func Middleware(secret []byte, st *db.Store) func(http.Handler) http.Handler {
 				respondAuthErr(w)
 				return
 			}
-			uid, err := ParseToken(secret, strings.TrimPrefix(h, "Bearer "))
+			uid, tv, err := ParseTokenWithVersion(secret, strings.TrimPrefix(h, "Bearer "))
 			if err != nil {
 				respondAuthErr(w)
 				return
@@ -35,6 +35,13 @@ func Middleware(secret []byte, st *db.Store) func(http.Handler) http.Handler {
 			}
 			u, err := st.Q().GetUserByID(r.Context(), id)
 			if err != nil {
+				respondAuthErr(w)
+				return
+			}
+			// 0008 token_version 校验：tv=0（迁移前签发的存量 token）仅在
+			// token_version 仍为初始值 1 时放行；一旦改密/重置/主动吊销递增
+			// 版本号，新旧 token 立即全部失效。
+			if (tv == 0 && u.TokenVersion != 1) || (tv > 0 && tv != u.TokenVersion) {
 				respondAuthErr(w)
 				return
 			}

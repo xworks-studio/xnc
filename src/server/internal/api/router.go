@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -14,6 +15,7 @@ import (
 	"xnc/server/internal/auth"
 	"xnc/server/internal/config"
 	"xnc/server/internal/db"
+	"xnc/server/internal/ratelimit"
 	"xnc/server/internal/registry"
 	"xnc/server/internal/rtvpool"
 	"xnc/server/internal/session"
@@ -36,6 +38,11 @@ type handlers struct {
 	// 等待方自清（sasAckTimeout），迟到的回执静默落空。
 	sasMu      sync.Mutex
 	sasWaiters map[string]chan proto.SasResult
+
+	// 入口防爆破限流器（仅 cfg.RateLimitEnabled=true 时非 nil；nil 恒放行）。
+	loginIPLimit    *ratelimit.Limiter
+	loginEmailLimit *ratelimit.Limiter
+	enrollIPLimit   *ratelimit.Limiter
 }
 
 // Close 停止 handler 的后台 worker（RTV 中继随进程生命周期，无独立停止面）。
@@ -82,15 +89,22 @@ func NewRouterWithSession(st *db.Store, cfg config.Config, reg *registry.Registr
 // newRouterWithSession 共享构造：返回 router 与停止后台 worker 的闭包（生产经
 // NewApp().Close() 调用；测试直接经 manager.Stop() 治理）。
 func newRouterWithSession(st *db.Store, cfg config.Config, reg *registry.Registry, sess *session.Manager) (http.Handler, func()) {
+	ownsSess := sess == nil
 	if sess == nil {
 		sess = session.New(reg, slog.Default())
 		sess.ShellPerNode = cfg.ShellPerNode
 		sess.ShellIdleTimeout = cfg.ShellIdleTimeout
 		sess.ShellMaxLifetime = cfg.ShellMaxLifetime
+		sess.CuPerNode = cfg.CuPerNode
 		sess.DesktopPerNode = cfg.DesktopPerNode
 		sess.DesktopIdleTimeout = cfg.DesktopIdleTimeout
 	}
 	h := &handlers{st: st, cfg: cfg, reg: reg, sess: sess}
+	if cfg.RateLimitEnabled {
+		h.loginIPLimit = ratelimit.New(20, time.Minute)
+		h.loginEmailLimit = ratelimit.New(10, time.Minute)
+		h.enrollIPLimit = ratelimit.New(30, time.Minute)
+	}
 	// RTV 票据签发/验签（relay-plane spec §3.1/§3.4）：签名密钥 env 注入
 	// （部署持久）；缺省进程内生成并告警（重启作废——relay-0 会话本就随进程
 	// 消亡，可接受；部署外部 relay 前必须配置 XNC_RTV_SIGNING_KEY）。
@@ -168,6 +182,8 @@ func newRouterWithSession(st *db.Store, cfg config.Config, reg *registry.Registr
 	r.Get("/api/health", func(w http.ResponseWriter, _ *http.Request) {
 		respondJSON(w, http.StatusOK, map[string]string{"status": "ok", "version": version.Version})
 	})
+	// Prometheus 指标面（文本 0.0.4；无外部依赖）。
+	r.Get("/metrics", h.prometheusMetrics)
 
 	r.Route("/api/auth", func(ar chi.Router) {
 		ar.Post("/login", h.login)
@@ -176,6 +192,7 @@ func newRouterWithSession(st *db.Store, cfg config.Config, reg *registry.Registr
 			g.Get("/me", h.me)
 			g.Patch("/me", h.updateMe)
 			g.Post("/password", h.changePassword)
+			g.Post("/revoke-sessions", h.revokeOwnSessions)
 		})
 	})
 
@@ -201,6 +218,7 @@ func newRouterWithSession(st *db.Store, cfg config.Config, reg *registry.Registr
 		ur.Get("/", h.listUsers)
 		ur.Patch("/{id}", h.updateUser)
 		ur.Delete("/{id}", h.deleteUser)
+		ur.Post("/{id}/revoke-sessions", h.adminRevokeUserSessions)
 	})
 
 	// RTV 中继观测面（管理端；原 MVP /statsz 的收权版本）。
@@ -248,9 +266,12 @@ func newRouterWithSession(st *db.Store, cfg config.Config, reg *registry.Registr
 		ar.Delete("/releases/{id}", h.adminDeleteRelease)
 		ar.Post("/rollout", h.adminRollout)
 		// relay 池管理（relay-plane）：列出/状态流转（审批 pending → active
-		// 等；admin = cluster owner，与 releases 同判定）。
+		// 等；admin = users.is_admin，与 releases 同判定）。
 		ar.Get("/relays", h.adminListRelays)
 		ar.Patch("/relays/{id}", h.adminSetRelayStatus)
+		// 活跃会话观测与一键强杀（admin-only）。
+		ar.Get("/sessions", h.adminListSessions)
+		ar.Delete("/sessions/{id}", h.adminKillSession)
 	})
 	// CLI 自更新（用户 JWT）：元信息 + 二进制
 	r.Route("/api/cli", func(cr chi.Router) {
@@ -265,9 +286,12 @@ func newRouterWithSession(st *db.Store, cfg config.Config, reg *registry.Registr
 	// 已换轨）。安装器是唯一安装入口：历史的一行流（/a/* /c* /install/*.ps1）
 	// 已在上线前整体移除。
 	r.Get("/installer", h.setupDownload)
+	r.Head("/installer", h.setupDownload)
 	r.Get("/installer.json", h.setupManifest)
+	r.Head("/installer.json", h.setupManifest)
 	// Linux 一键安装引导（curl -L /install.sh | sudo bash；平台化分发）。
 	r.Get("/install.sh", h.installScript)
+	r.Head("/install.sh", h.installScript)
 
 	r.Route("/api/nodes", func(nr chi.Router) {
 		nr.Use(auth.Middleware(cfg.JWTSecret, st))
@@ -284,6 +308,10 @@ func newRouterWithSession(st *db.Store, cfg config.Config, reg *registry.Registr
 		nr.Post("/{id}/files/download", h.fileDownload)
 		// tunnel：RDP 等端口隧道，kind=tunnel，白名单 target 解析 host/port
 		nr.Post("/{id}/tunnel", h.tunnelStart)
+		// computer-use（2026-11-13 原生设计）：UIA 语义面会话，kind=
+		// computer-use，startSession 路径（RBAC operator+，relay sdata
+		// 双腿，帧不透明）；每节点并发上限 + shell 同款 idle 治理
+		nr.Post("/{id}/computer-use", h.cuStart)
 		// screen 会话已随 RTV 重构退役（2026-09-08）：旧 CLI 报退役提示，
 		// 端点不再提供——流式观看走 /desktop，快照恢复列后续 PATCH。
 		// desktop：实时桌面会话（RTV 中继），startSession 路径；
@@ -308,5 +336,11 @@ func newRouterWithSession(st *db.Store, cfg config.Config, reg *registry.Registr
 	// index.html（react-router 客户端路由）；/api/* 前缀在 handler 内
 	// 保持 404，不被 SPA 吞掉。
 	r.Mount("/", server.SPAHandler())
-	return r, func() { h.pool.Stop(); _ = h.Close() }
+	return r, func() {
+		h.pool.Stop()
+		if ownsSess {
+			sess.Close()
+		}
+		_ = h.Close()
+	}
 }

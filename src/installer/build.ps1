@@ -1,4 +1,4 @@
-# build.ps1 - one-shot installer build (spec section 3): build the five
+﻿# build.ps1 - one-shot installer build (spec section 3): build the six
 # binaries via the existing build paths, then compile installer/xnc.iss with
 # ISCC (version + channel injection), and emit the setup exe sha256 to
 # stdout plus a bin\<setup>.sha256 sidecar.
@@ -35,7 +35,7 @@ function Invoke-Step([string]$name, [scriptblock]$body) {
     if ($LASTEXITCODE -ne 0) { throw "$name failed (exit $LASTEXITCODE)" }
 }
 
-# 1) five binaries (five-binary version single-source, 2026-09-15 spec:
+# 1) six binaries (six-binary version single-source, 2026-09-15 spec;
 #    agent via ldflags as before; CLI/shellhost via -X main.<name>Version;
 #    host via XNC_HOST_VERSION env + build.rs rerun-if-env-changed; core via
 #    XNC_VERSION env -> build.bat /DXNC_VERSION).
@@ -52,6 +52,13 @@ Invoke-Step "build xnc.exe (cli)" {
 Invoke-Step "build xnc-shell.exe (shellhost)" {
     Push-Location (Join-Path $src "shellhost")
     try { go build -ldflags "-X main.shellVersion=$Version" -o (Join-Path $bin "xnc-shell.exe") . }
+    finally { Pop-Location }
+}
+# 六进制（2026-11-13 computer-use）：UIA 引擎，Go；core START_TOOL 在
+# 用户会话内拉起（与 xnc-shell 同 spawn 桥/同目录约定）。
+Invoke-Step "build xnc-uia.exe (uiahost)" {
+    Push-Location (Join-Path $src "uiahost")
+    try { go build -ldflags "-X main.uiaVersion=$Version" -o (Join-Path $bin "xnc-uia.exe") . }
     finally { Pop-Location }
 }
 # Native build.bat scripts must run via cmd from their own directory (they
@@ -140,7 +147,7 @@ if (-not $SkipIdd) {
     } else { Write-Output "build.ps1: reuse cached idd driver"; $iddBuilt = $true }
 }
 
-# Version single-source check (five-binary, 2026-09-15 spec): every packaged
+# Version single-source check (six-binary, 2026-09-15 spec): every packaged
 # binary must self-report the version being packaged. CLI/shell/host/core
 # speak `--version` (agent: existing flag; CLI: cobra; shellhost: stdlib
 # flag; host: clap; core: wmain branch). Any mismatch fails the build —
@@ -149,6 +156,7 @@ $versionTargets = @(
     @{ Exe = "xnc-agent.exe";  Flag = "--version" },
     @{ Exe = "xnc.exe";         Flag = "--version" },
     @{ Exe = "xnc-shell.exe";   Flag = "--version" },
+    @{ Exe = "xnc-uia.exe";     Flag = "--version" },
     @{ Exe = "xnc-host.exe";    Flag = "--version" },
     @{ Exe = "xnc-core.exe";    Flag = "--version" }
 )
@@ -218,7 +226,7 @@ function Sign-Artifact([string]$file) {
         Write-Output "build.ps1: signed $(Split-Path -Leaf $file)"
     }
 }
-foreach ($exe in @("xnc-agent.exe", "xnc.exe", "xnc-shell.exe", "xnc-core.exe", "xnc-host.exe")) {
+foreach ($exe in @("xnc-agent.exe", "xnc.exe", "xnc-shell.exe", "xnc-uia.exe", "xnc-core.exe", "xnc-host.exe")) {
     Sign-Artifact (Join-Path $bin $exe)
 }
 # 驱动签名走 signtool（Set-AuthenticodeSignature 不产目录签名所需的

@@ -1028,7 +1028,8 @@ int SelftestMain() {
       {
         uint8_t secret[32];
         for (int i = 0; i < 32; i++) secret[i] = (uint8_t)(i + 1);
-        Frame ok = EncodeCreateShellOk(Frame{0, kMsgCreateShell, 0xABCE, {}},
+        Frame ok = EncodeCreateShellOk(kMsgCreateShell,
+                                       Frame{0, kMsgCreateShell, 0xABCE, {}},
                                        0x11223344,
                                        L"\\\\.\\pipe\\xnc-shell-77-1", secret);
         const char* name = "\\\\.\\pipe\\xnc-shell-77-1";  // 23 chars

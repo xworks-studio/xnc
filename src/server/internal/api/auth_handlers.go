@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -28,10 +29,34 @@ func newUserDTO(id, email, name string) userDTO {
 	return userDTO{ID: id, Email: email, DisplayName: name}
 }
 
+// clientIP 提取客户端 IP（优先 X-Forwarded-For 首跳，其次 RemoteAddr 剥端口）。
+func clientIP(r *http.Request) string {
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		if ip := strings.TrimSpace(strings.Split(xff, ",")[0]); ip != "" {
+			return ip
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil && host != "" {
+		return host
+	}
+	return r.RemoteAddr
+}
+
 func (h *handlers) login(w http.ResponseWriter, r *http.Request) {
+	ip := clientIP(r)
+	if !h.loginIPLimit.Allow(ip) {
+		respondError(w, proto.Err(429, "RATE_LIMITED", "too many login attempts, please try again later"))
+		return
+	}
 	var req struct{ Email, Password string }
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		respondError(w, proto.Err(400, proto.CodeInternal, "bad request"))
+		return
+	}
+	emailKey := strings.ToLower(strings.TrimSpace(req.Email))
+	if emailKey != "" && !h.loginEmailLimit.Allow(emailKey) {
+		respondError(w, proto.Err(429, "RATE_LIMITED", "too many login attempts for this account"))
 		return
 	}
 	u, err := h.st.Q().GetUserByEmail(r.Context(), req.Email)
@@ -39,16 +64,18 @@ func (h *handlers) login(w http.ResponseWriter, r *http.Request) {
 		respondError(w, proto.Err(401, proto.CodeUnauthorized, "invalid credentials"))
 		return
 	}
-	tok, err := auth.MakeToken(h.cfg.JWTSecret, u.ID.String(), 24*time.Hour)
+	tok, err := auth.MakeTokenWithVersion(h.cfg.JWTSecret, u.ID.String(), u.TokenVersion, 24*time.Hour)
 	if err != nil {
 		respondError(w, proto.Err(500, proto.CodeInternal, "token"))
 		return
 	}
 	// 上次登录时间（0006，Users 页独立列）：best-effort，失败不阻断登录。
 	_ = h.st.Q().TouchUserLogin(r.Context(), u.ID)
+	dto := newUserDTO(u.ID.String(), u.Email, u.DisplayName)
+	dto.IsAdmin = u.IsAdmin
 	respondJSON(w, 200, map[string]any{
 		"token": tok,
-		"user":  newUserDTO(u.ID.String(), u.Email, u.DisplayName),
+		"user":  dto,
 	})
 }
 
@@ -124,6 +151,22 @@ func (h *handlers) changePassword(w http.ResponseWriter, r *http.Request) {
 	defer acancel()
 	_ = h.st.Q().InsertAuditLog(actx, sqlc.InsertAuditLogParams{
 		UserID: pgUUID(u.ID), Action: "user.password_change", Metadata: []byte("{}"),
+	})
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// revokeOwnSessions — POST /api/auth/revoke-sessions：递增当前用户 token_version，
+// 立即失效该用户在所有设备/CLI 上的存量 JWT（含当前会话），审计 user.sessions.revoke。
+func (h *handlers) revokeOwnSessions(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFrom(r.Context())
+	if _, err := h.st.Q().BumpUserTokenVersion(r.Context(), u.ID); err != nil {
+		respondError(w, proto.Err(500, proto.CodeInternal, "revoke sessions"))
+		return
+	}
+	actx, acancel := context.WithTimeout(context.Background(), auditInsertTimeout)
+	defer acancel()
+	_ = h.st.Q().InsertAuditLog(actx, sqlc.InsertAuditLogParams{
+		UserID: pgUUID(u.ID), Action: "user.sessions.revoke", Metadata: []byte("{}"),
 	})
 	w.WriteHeader(http.StatusNoContent)
 }

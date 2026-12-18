@@ -442,3 +442,102 @@ func TestDesktopControlFlow(t *testing.T) {
 	assert.False(t, ok)
 	assert.Equal(t, "no-session", reason)
 }
+
+// TestIdleTimeoutClosesComputerUse：CU 会话必须走 shell 同款 idle 治理
+// （2026-11-13 审查:Create 快照了治理参数但 sweep 漏扫 CU——双腿静默
+// 会话永不回收，白占每节点配额并钉住节点侧 UIA 引擎进程）。
+func TestIdleTimeoutClosesComputerUse(t *testing.T) {
+	id, m := onlineMgr(t)
+	defer m.Close()
+	m.ShellIdleTimeout = 100 * time.Millisecond
+	m.setJanitorInterval(30 * time.Millisecond)
+
+	var reasons []string
+	res, _ := m.Create(id, uuid.New(), proto.KindComputerUse, []byte(`{}`))
+	m.SetFinishFn(res.Session, func(r string) { reasons = append(reasons, r) })
+
+	require.Eventually(t, func() bool { return len(reasons) > 0 }, 3*time.Second, 50*time.Millisecond)
+	assert.Equal(t, "idle-timeout", reasons[0])
+}
+
+// TestRelayRoutedOrphanSwept：relay 路由的非长会话（exec/file/tunnel）停掉
+// Opening TTL 后，若丢失 RELAY_SESSION_CLOSED 终局上报，超过
+// RelayOrphanTimeout 未收到 ActiveSids Touch 即被 janitor 回收，防止泄漏。
+func TestRelayRoutedOrphanSwept(t *testing.T) {
+	id, m := onlineMgr(t)
+	defer m.Close()
+	m.RelayOrphanTimeout = 120 * time.Millisecond
+	m.setJanitorInterval(30 * time.Millisecond)
+
+	res, apiErr := m.Create(id, uuid.New(), proto.KindExec, []byte(`{}`))
+	require.Nil(t, apiErr)
+	m.MarkRelayRouted(res.Session.ID)
+
+	closed := make(chan string, 1)
+	m.SetFinishFn(res.Session, func(r string) { closed <- r })
+
+	// 活跃期间持续 TouchActivity（模拟 relay 10s STATS ActiveSids）不应被扫。
+	for i := 0; i < 4; i++ {
+		time.Sleep(50 * time.Millisecond)
+		m.TouchActivity(res.Session.ID)
+	}
+	select {
+	case r := <-closed:
+		t.Fatalf("active relay-routed exec swept prematurely: %s", r)
+	default:
+	}
+
+	// 停止 Touch 后超过 RelayOrphanTimeout → 回收并带 relay-orphan 原因。
+	select {
+	case r := <-closed:
+		assert.Equal(t, "relay-orphan", r)
+	case <-time.After(2 * time.Second):
+		t.Fatal("orphaned relay-routed exec was not swept")
+	}
+	assert.Equal(t, 0, m.CountActive(proto.KindExec))
+}
+
+func TestListActiveAndHas(t *testing.T) {
+	id, m := onlineMgr(t)
+	defer m.Close()
+	u := uuid.New()
+	r1, apiErr := m.Create(id, u, proto.KindShell, []byte(`{}`))
+	require.Nil(t, apiErr)
+	r2, apiErr := m.Create(id, u, proto.KindComputerUse, []byte(`{}`))
+	require.Nil(t, apiErr)
+	m.MarkRelayRouted(r2.Session.ID)
+
+	assert.True(t, m.Has(r1.Session.ID))
+	assert.True(t, m.Has(r2.Session.ID))
+	assert.False(t, m.Has("no-such-sid"))
+
+	active := m.ListActive()
+	require.Len(t, active, 2)
+	byID := map[string]ActiveSessionInfo{}
+	for _, a := range active {
+		byID[a.ID] = a
+	}
+	assert.Equal(t, proto.KindShell, byID[r1.Session.ID].Kind)
+	assert.False(t, byID[r1.Session.ID].RelayRouted)
+	assert.Equal(t, proto.KindComputerUse, byID[r2.Session.ID].Kind)
+	assert.True(t, byID[r2.Session.ID].RelayRouted)
+}
+
+func TestCreateDesktopViewOnlySkipsLease(t *testing.T) {
+	id, m := onlineMgr(t)
+	defer m.Close()
+
+	// viewer 只读会话（allowLease=false）：不授予输入约，不占用节点控制权。
+	vRes, apiErr := m.CreateDesktop(id, uuid.New(), []byte(`{}`), false)
+	require.Nil(t, apiErr)
+	assert.False(t, vRes.LeaseGranted)
+	assert.Empty(t, vRes.LeaseID)
+	sid, _ := m.DesktopLeaseOf(id)
+	assert.Empty(t, sid)
+
+	// 随后的 operator 会话（allowLease=true）仍可顺利拿到首个输入约。
+	opRes, apiErr := m.CreateDesktop(id, uuid.New(), []byte(`{}`), true)
+	require.Nil(t, apiErr)
+	assert.True(t, opRes.LeaseGranted)
+	assert.NotEmpty(t, opRes.LeaseID)
+}

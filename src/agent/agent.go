@@ -330,6 +330,10 @@ func (a *Agent) runConnected(ctx context.Context, b *binding.Binding) error {
 		engine.Register(proto.KindShell, &session.Shell{Log: slog.Default(), Host: shellHost})
 		engine.Register(proto.KindFile, session.NewFile(slog.Default()))
 		engine.Register(proto.KindTunnel, session.NewTunnel(slog.Default()))
+		// computer-use(2026-11-13 原生设计):UIA 语义面会话;Windows =
+		// core START_TOOL 拉起 xnc-uia 后互泵,其余平台恒回
+		// CU_UNSUPPORTED(session/cu_other.go)。
+		engine.Register(proto.KindComputerUse, session.NewCU(a.StateDir, slog.Default()))
 		engine.Register(proto.KindScreen, session.NewScreenHandler(a.StateDir))
 		// desktop(RTV thin):凭据 = env(dev)→ 生产缺省(XNCCore 服务的
 		// \\.\pipe\xnc-core + <StateDir>\core-secret.hex)；nodeId 取注册

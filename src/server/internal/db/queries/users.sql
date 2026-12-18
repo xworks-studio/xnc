@@ -17,7 +17,12 @@ VALUES ($1, $2, $3, $4, $5) RETURNING *;
 UPDATE users SET display_name = $2 WHERE id = $1;
 
 -- name: UpdateUserPassword :execrows
-UPDATE users SET password_hash = $2 WHERE id = $1;
+-- 改密/管理员重置密码同步递增 token_version，立即吊销该用户所有存量 JWT。
+UPDATE users SET password_hash = $2, token_version = token_version + 1 WHERE id = $1;
+
+-- name: BumpUserTokenVersion :execrows
+-- 主动踢下线（自助全端退出 / 管理员强制吊销）：仅递增 token_version。
+UPDATE users SET token_version = token_version + 1 WHERE id = $1;
 
 -- name: TouchUserLogin :exec
 -- login 成功后记上次登录（best-effort：失败不阻断登录）。0006 起 Users 页独立列。
