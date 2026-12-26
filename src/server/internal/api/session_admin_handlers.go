@@ -40,32 +40,48 @@ func (h *handlers) adminListSessions(w http.ResponseWriter, r *http.Request) {
 		return list[i].StartedAt.After(list[j].StartedAt)
 	})
 
-	// 批量查名本地去重缓存，避免同节点/同用户重复查库。
+	// 批量查询节点名与用户邮箱（消除 N+1 查库）。
+	nodeIDSet := map[uuid.UUID]struct{}{}
+	userIDSet := map[uuid.UUID]struct{}{}
+	for _, s := range list {
+		nodeIDSet[s.NodeID] = struct{}{}
+		userIDSet[s.UserID] = struct{}{}
+	}
+	nodeIDs := make([]uuid.UUID, 0, len(nodeIDSet))
+	for id := range nodeIDSet {
+		nodeIDs = append(nodeIDs, id)
+	}
+	userIDs := make([]uuid.UUID, 0, len(userIDSet))
+	for id := range userIDSet {
+		userIDs = append(userIDs, id)
+	}
 	nodeNames := map[uuid.UUID]string{}
 	userEmails := map[uuid.UUID]string{}
+	if h.st != nil {
+		if len(nodeIDs) > 0 {
+			if rows, err := h.st.Q().GetNodesByIDs(r.Context(), nodeIDs); err == nil {
+				for _, n := range rows {
+					nodeNames[n.ID] = n.Name
+				}
+			}
+		}
+		if len(userIDs) > 0 {
+			if rows, err := h.st.Q().GetUsersByIDs(r.Context(), userIDs); err == nil {
+				for _, usr := range rows {
+					userEmails[usr.ID] = usr.Email
+				}
+			}
+		}
+	}
 	out := make([]activeSessionDTO, 0, len(list))
 	for _, s := range list {
-		nodeName, ok := nodeNames[s.NodeID]
-		if !ok && h.st != nil {
-			if n, err := h.st.Q().GetNodeByID(r.Context(), s.NodeID); err == nil {
-				nodeName = n.Name
-			}
-			nodeNames[s.NodeID] = nodeName
-		}
-		userEmail, ok := userEmails[s.UserID]
-		if !ok && h.st != nil {
-			if usr, err := h.st.Q().GetUserByID(r.Context(), s.UserID); err == nil {
-				userEmail = usr.Email
-			}
-			userEmails[s.UserID] = userEmail
-		}
 		out = append(out, activeSessionDTO{
 			ID:           s.ID,
 			Kind:         s.Kind,
 			NodeID:       s.NodeID.String(),
-			NodeName:     nodeName,
+			NodeName:     nodeNames[s.NodeID],
 			UserID:       s.UserID.String(),
-			UserEmail:    userEmail,
+			UserEmail:    userEmails[s.UserID],
 			StartedAt:    s.StartedAt,
 			LastActivity: s.LastActivity,
 			RelayRouted:  s.RelayRouted,

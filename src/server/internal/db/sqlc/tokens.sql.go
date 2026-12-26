@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const consumeEnrollmentToken = `-- name: ConsumeEnrollmentToken :one
@@ -31,12 +32,12 @@ VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, cluster_id, token_hash, expires_at
 `
 
 type CreateEnrollmentTokenParams struct {
-	ID        uuid.UUID `json:"id"`
-	ClusterID uuid.UUID `json:"cluster_id"`
-	TokenHash string    `json:"token_hash"`
-	ExpiresAt time.Time `json:"expires_at"`
-	MaxUses   int32     `json:"max_uses"`
-	CreatedBy uuid.UUID `json:"created_by"`
+	ID        uuid.UUID   `json:"id"`
+	ClusterID uuid.UUID   `json:"cluster_id"`
+	TokenHash string      `json:"token_hash"`
+	ExpiresAt time.Time   `json:"expires_at"`
+	MaxUses   int32       `json:"max_uses"`
+	CreatedBy pgtype.UUID `json:"created_by"`
 }
 
 func (q *Queries) CreateEnrollmentToken(ctx context.Context, arg CreateEnrollmentTokenParams) (EnrollmentToken, error) {

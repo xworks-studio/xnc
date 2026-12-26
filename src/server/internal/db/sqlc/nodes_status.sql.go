@@ -59,6 +59,36 @@ func (q *Queries) GetNodeForUser(ctx context.Context, arg GetNodeForUserParams) 
 	return i, err
 }
 
+const getNodesByIDs = `-- name: GetNodesByIDs :many
+SELECT id, name, cluster_id FROM nodes WHERE id = ANY($1::uuid[])
+`
+
+type GetNodesByIDsRow struct {
+	ID        uuid.UUID `json:"id"`
+	Name      string    `json:"name"`
+	ClusterID uuid.UUID `json:"cluster_id"`
+}
+
+func (q *Queries) GetNodesByIDs(ctx context.Context, dollar_1 []uuid.UUID) ([]GetNodesByIDsRow, error) {
+	rows, err := q.db.Query(ctx, getNodesByIDs, dollar_1)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []GetNodesByIDsRow
+	for rows.Next() {
+		var i GetNodesByIDsRow
+		if err := rows.Scan(&i.ID, &i.Name, &i.ClusterID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listNodesForUser = `-- name: ListNodesForUser :many
 SELECT n.id, n.cluster_id, n.name, n.hostname, n.os_version, n.agent_version,
        n.shell_type, n.status, n.last_seen_at, n.platform, c.name AS cluster_name
@@ -125,6 +155,21 @@ type SetNodeStatusParams struct {
 
 func (q *Queries) SetNodeStatus(ctx context.Context, arg SetNodeStatusParams) error {
 	_, err := q.db.Exec(ctx, setNodeStatus, arg.ID, arg.Status)
+	return err
+}
+
+const setNodeStatusIfNotDisabled = `-- name: SetNodeStatusIfNotDisabled :exec
+UPDATE nodes SET status = $2 WHERE id = $1 AND status <> 'disabled'
+`
+
+type SetNodeStatusIfNotDisabledParams struct {
+	ID     uuid.UUID `json:"id"`
+	Status string    `json:"status"`
+}
+
+// 保护 disabled 终态：agent 重连/断连不得自动把被禁用节点翻回 online/offline。
+func (q *Queries) SetNodeStatusIfNotDisabled(ctx context.Context, arg SetNodeStatusIfNotDisabledParams) error {
+	_, err := q.db.Exec(ctx, setNodeStatusIfNotDisabled, arg.ID, arg.Status)
 	return err
 }
 

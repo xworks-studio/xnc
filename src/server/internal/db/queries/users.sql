@@ -7,6 +7,9 @@ SELECT * FROM users WHERE email = $1;
 -- name: GetUserByID :one
 SELECT * FROM users WHERE id = $1;
 
+-- name: GetUsersByIDs :many
+SELECT id, email, display_name FROM users WHERE id = ANY($1::uuid[]);
+
 -- name: CreateUser :one
 -- is_admin 显式入参：bootstrap 首启 admin 需 true（0005 起 admin 是显式列，
 -- 全新库不经迁移回填，漏设则首启 admin 不是 admin）。

@@ -34,7 +34,15 @@ func enrollMachine(t *testing.T, srv *httptest.Server, adminTok, clusterID,
 	hostname, machineID string,
 ) string {
 	t.Helper()
-	pub, _, err := ed25519.GenerateKey(nil)
+	id, _ := enrollMachineWithKey(t, srv, adminTok, clusterID, hostname, machineID)
+	return id
+}
+
+func enrollMachineWithKey(t *testing.T, srv *httptest.Server, adminTok, clusterID,
+	hostname, machineID string,
+) (string, ed25519.PrivateKey) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(nil)
 	require.NoError(t, err)
 	tok := mintToken(t, srv, adminTok, clusterID)
 	body := fmt.Sprintf(`{"token":%q,"hostname":%q,"machineId":%q,
@@ -49,7 +57,7 @@ func enrollMachine(t *testing.T, srv *httptest.Server, adminTok, clusterID,
 		NodeID string `json:"nodeId"`
 	}
 	require.NoError(t, decodeJSON(resp.Body, &out))
-	return out.NodeID
+	return out.NodeID, priv
 }
 
 // createOwnedCluster：admin（或指定 token 的用户）建一个新 cluster 并返回 id。

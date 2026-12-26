@@ -1,6 +1,13 @@
 -- name: SetNodeStatus :exec
 UPDATE nodes SET status = $2 WHERE id = $1;
 
+-- name: SetNodeStatusIfNotDisabled :exec
+-- 保护 disabled 终态：agent 重连/断连不得自动把被禁用节点翻回 online/offline。
+UPDATE nodes SET status = $2 WHERE id = $1 AND status <> 'disabled';
+
+-- name: GetNodesByIDs :many
+SELECT id, name, cluster_id FROM nodes WHERE id = ANY($1::uuid[]);
+
 -- name: TouchNode :exec
 UPDATE nodes SET last_seen_at = now() WHERE id = $1;
 

@@ -22,9 +22,6 @@ SELECT * FROM relays WHERE id = $1;
 -- name: ListRelays :many
 SELECT * FROM relays ORDER BY created_at;
 
--- name: ListActiveRelays :many
-SELECT * FROM relays WHERE status = 'active' ORDER BY created_at;
-
 -- name: SetRelayStatus :execrows
 UPDATE relays SET status = $2 WHERE id = $1;
 

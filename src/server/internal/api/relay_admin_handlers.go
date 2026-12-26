@@ -64,7 +64,7 @@ func (h *handlers) adminSetRelayStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	id := chi.URLParam(r, "id")
 	if id == "" || len(id) > 32 {
-		respondError(w, proto.Err(404, proto.CodeNodeNotFound, "relay not found"))
+		respondError(w, proto.Err(404, "RELAY_NOT_FOUND", "relay not found"))
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, relayBodyMaxBytes)
@@ -79,7 +79,7 @@ func (h *handlers) adminSetRelayStatus(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	row, err := h.st.Q().GetRelay(ctx, id)
 	if err != nil {
-		respondError(w, proto.Err(404, proto.CodeNodeNotFound, "relay not found"))
+		respondError(w, proto.Err(404, "RELAY_NOT_FOUND", "relay not found"))
 		return
 	}
 	if !relayStatusLegal(row.Status, req.Status) {
@@ -102,6 +102,7 @@ func (h *handlers) adminSetRelayStatus(w http.ResponseWriter, r *http.Request) {
 	actx, acancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer acancel()
 	_ = h.st.Q().InsertAuditLog(actx, sqlc.InsertAuditLogParams{
+		UserID:   pgUUID(u.ID),
 		Action:   "relay.status",
 		Metadata: mustJSON(map[string]string{"relayId": id, "from": from, "to": req.Status}),
 	})

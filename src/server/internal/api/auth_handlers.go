@@ -29,11 +29,20 @@ func newUserDTO(id, email, name string) userDTO {
 	return userDTO{ID: id, Email: email, DisplayName: name}
 }
 
-// clientIP 提取客户端 IP（优先 X-Forwarded-For 首跳，其次 RemoteAddr 剥端口）。
+// clientIP 提取客户端 IP：优先 Cloudflare 的 CF-Connecting-IP，其次取
+// X-Forwarded-For 右侧非空项（反代追加，客户端难以伪造覆盖），最终回落 RemoteAddr。
 func clientIP(r *http.Request) string {
+	if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
+		if ip := net.ParseIP(cf); ip != nil {
+			return ip.String()
+		}
+	}
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if ip := strings.TrimSpace(strings.Split(xff, ",")[0]); ip != "" {
-			return ip
+		parts := strings.Split(xff, ",")
+		for i := len(parts) - 1; i >= 0; i-- {
+			if ip := strings.TrimSpace(parts[i]); ip != "" && net.ParseIP(ip) != nil {
+				return ip
+			}
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
@@ -131,8 +140,8 @@ func (h *handlers) changePassword(w http.ResponseWriter, r *http.Request) {
 		respondError(w, proto.Err(401, proto.CodeUnauthorized, "invalid credentials"))
 		return
 	}
-	if len(req.NewPassword) < 8 {
-		respondError(w, proto.Err(400, proto.CodeInternal, "new password must be at least 8 characters"))
+	if len(req.NewPassword) < 8 || len(req.NewPassword) > 72 {
+		respondError(w, proto.Err(400, proto.CodeInternal, "new password must be 8-72 bytes"))
 		return
 	}
 	hash, err := auth.HashPassword(req.NewPassword)

@@ -2,10 +2,12 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"xnc/server/internal/db"
 	"xnc/server/internal/db/sqlc"
@@ -35,13 +37,18 @@ func Middleware(secret []byte, st *db.Store) func(http.Handler) http.Handler {
 			}
 			u, err := st.Q().GetUserByID(r.Context(), id)
 			if err != nil {
-				respondAuthErr(w)
+				if errors.Is(err, pgx.ErrNoRows) {
+					respondAuthErr(w)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":{"code":"INTERNAL","message":"auth lookup unavailable"}}`))
 				return
 			}
 			// 0008 token_version 校验：tv=0（迁移前签发的存量 token）仅在
-			// token_version 仍为初始值 1 时放行；一旦改密/重置/主动吊销递增
-			// 版本号，新旧 token 立即全部失效。
-			if (tv == 0 && u.TokenVersion != 1) || (tv > 0 && tv != u.TokenVersion) {
+			// token_version 仍为初始值 1 时放行；tv<0 或与当前版本不一致一律拒绝。
+			if (tv == 0 && u.TokenVersion != 1) || (tv != 0 && tv != u.TokenVersion) {
 				respondAuthErr(w)
 				return
 			}
@@ -58,4 +65,18 @@ func respondAuthErr(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusUnauthorized)
 	_, _ = w.Write([]byte(`{"error":{"code":"UNAUTHORIZED","message":"invalid token"}}`))
+}
+
+// RequireAdmin 平台管理员门禁（必须在 Middleware 之后挂载）。
+func RequireAdmin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u := UserFrom(r.Context())
+		if !u.IsAdmin {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"code":"FORBIDDEN","message":"admin required"}}`))
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }

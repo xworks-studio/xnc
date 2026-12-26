@@ -9,9 +9,6 @@ WHERE m.cluster_id = $1 ORDER BY u.email;
 -- name: AddMember :exec
 INSERT INTO cluster_members (cluster_id, user_id, role) VALUES ($1, $2, $3);
 
--- name: RemoveMember :exec
-DELETE FROM cluster_members WHERE cluster_id = $1 AND user_id = $2;
-
 -- name: RemoveMemberGuarded :execrows
 -- 原子化的最后 owner 保护：目标非 owner 直接删；是 owner 则须还有其他
 -- owner（子查询在同一语句内判定，封死查-删分离窗口的并发双删清光 owner）。
@@ -31,8 +28,8 @@ WHERE m.cluster_id = $1 AND m.user_id = $2
        OR (SELECT count(*) FROM cluster_members sub
            WHERE sub.cluster_id = $1 AND sub.role = 'owner') > 1);
 
+-- name: CountClusterMembers :one
+SELECT count(*) FROM cluster_members WHERE cluster_id = $1;
+
 -- name: GetMemberRole :one
 SELECT role FROM cluster_members WHERE cluster_id = $1 AND user_id = $2;
-
--- name: CountClusterOwners :one
-SELECT count(*) FROM cluster_members WHERE cluster_id = $1 AND role = 'owner';

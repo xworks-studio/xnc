@@ -6,10 +6,13 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
@@ -46,6 +49,15 @@ func (h *handlers) createUser(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil ||
 		req.Email == "" || req.Password == "" {
 		respondError(w, proto.Err(400, proto.CodeInternal, "email and password required"))
+		return
+	}
+	if len(req.Password) < 8 || len(req.Password) > 72 {
+		respondError(w, proto.Err(400, proto.CodeInternal, "password must be 8-72 bytes"))
+		return
+	}
+	req.DisplayName = strings.TrimSpace(req.DisplayName)
+	if utf8.RuneCountInString(req.DisplayName) > 64 {
+		respondError(w, proto.Err(400, proto.CodeInternal, "display_name too long (max 64)"))
 		return
 	}
 	hash, err := auth.HashPassword(req.Password)
@@ -161,49 +173,66 @@ func (h *handlers) updateUser(w http.ResponseWriter, r *http.Request) {
 		respondError(w, proto.Err(400, proto.CodeInternal, "nothing to update"))
 		return
 	}
-	if req.DisplayName != nil && *req.DisplayName != target.DisplayName {
-		if _, err := h.st.Q().UpdateUserDisplayName(r.Context(), sqlc.UpdateUserDisplayNameParams{
-			ID: uid, DisplayName: *req.DisplayName,
-		}); err != nil {
-			respondError(w, proto.Err(500, proto.CodeInternal, "update display name"))
+	var newName string
+	if req.DisplayName != nil {
+		newName = strings.TrimSpace(*req.DisplayName)
+		if utf8.RuneCountInString(newName) > 64 {
+			respondError(w, proto.Err(400, proto.CodeInternal, "display_name too long (max 64)"))
 			return
 		}
-		target.DisplayName = *req.DisplayName
-		h.auditUser(u.ID, "user.update",
-			map[string]string{"user_id": uid.String()})
 	}
+	var newHash string
 	if req.Password != nil {
-		if *req.Password == "" {
-			respondError(w, proto.Err(400, proto.CodeInternal, "password must not be empty"))
+		if len(*req.Password) < 8 || len(*req.Password) > 72 {
+			respondError(w, proto.Err(400, proto.CodeInternal, "password must be 8-72 bytes"))
 			return
 		}
-		hash, err := auth.HashPassword(*req.Password)
-		if err != nil {
+		var herr error
+		newHash, herr = auth.HashPassword(*req.Password)
+		if herr != nil {
 			respondError(w, proto.Err(500, proto.CodeInternal, "hash password"))
 			return
 		}
-		if _, err := h.st.Q().UpdateUserPassword(r.Context(), sqlc.UpdateUserPasswordParams{
-			ID: uid, PasswordHash: hash,
-		}); err != nil {
-			respondError(w, proto.Err(500, proto.CodeInternal, "update password"))
-			return
-		}
-		h.auditUser(u.ID, "user.password.reset",
-			map[string]string{"user_id": uid.String()})
 	}
-	if req.IsAdmin != nil && *req.IsAdmin != target.IsAdmin {
-		// 最后 admin 守卫的并发双撤同样有旧快照竞态，经全局 advisory 锁串行。
-		err := func() error {
-			tx, terr := h.st.Pool().Begin(r.Context())
-			if terr != nil {
-				return terr
-			}
-			defer tx.Rollback(r.Context())
+	// 所有字段变更收敛至单一事务，避免 is_admin 校验失败时遗留半更新状态。
+	changedName, changedPass, changedAdmin := false, false, false
+	err = func() error {
+		tx, terr := h.st.Pool().Begin(r.Context())
+		if terr != nil {
+			return terr
+		}
+		defer tx.Rollback(r.Context()) //nolint:errcheck
+		q := sqlc.New(tx)
+		if req.IsAdmin != nil {
 			if _, terr := tx.Exec(r.Context(),
 				`SELECT pg_advisory_xact_lock(hashtextextended('users:is_admin', 0))`); terr != nil {
 				return terr
 			}
-			n, terr := sqlc.New(tx).UpdateUserIsAdmin(r.Context(), sqlc.UpdateUserIsAdminParams{
+		}
+		cur, terr := q.GetUserByID(r.Context(), uid)
+		if terr != nil {
+			return terr
+		}
+		target = cur
+		if req.DisplayName != nil && newName != cur.DisplayName {
+			if _, terr := q.UpdateUserDisplayName(r.Context(), sqlc.UpdateUserDisplayNameParams{
+				ID: uid, DisplayName: newName,
+			}); terr != nil {
+				return terr
+			}
+			target.DisplayName = newName
+			changedName = true
+		}
+		if req.Password != nil {
+			if _, terr := q.UpdateUserPassword(r.Context(), sqlc.UpdateUserPasswordParams{
+				ID: uid, PasswordHash: newHash,
+			}); terr != nil {
+				return terr
+			}
+			changedPass = true
+		}
+		if req.IsAdmin != nil && *req.IsAdmin != cur.IsAdmin {
+			n, terr := q.UpdateUserIsAdmin(r.Context(), sqlc.UpdateUserIsAdminParams{
 				ID: uid, IsAdmin: *req.IsAdmin,
 			})
 			if terr != nil {
@@ -212,20 +241,32 @@ func (h *handlers) updateUser(w http.ResponseWriter, r *http.Request) {
 			if n == 0 {
 				return errLastAdmin
 			}
-			return tx.Commit(r.Context())
-		}()
-		if errors.Is(err, errLastAdmin) {
-			respondError(w, proto.Err(400, proto.CodeLastAdmin,
-				"cannot demote the last admin"))
-			return
+			target.IsAdmin = *req.IsAdmin
+			changedAdmin = true
 		}
-		if err != nil {
-			respondError(w, proto.Err(500, proto.CodeInternal, "update is_admin"))
-			return
-		}
-		target.IsAdmin = *req.IsAdmin
+		return tx.Commit(r.Context())
+	}()
+	switch {
+	case err == nil:
+	case errors.Is(err, pgx.ErrNoRows):
+		respondError(w, proto.Err(404, proto.CodeUserNotFound, "user not found"))
+		return
+	case errors.Is(err, errLastAdmin):
+		respondError(w, proto.Err(400, proto.CodeLastAdmin, "cannot demote the last admin"))
+		return
+	default:
+		respondError(w, proto.Err(500, proto.CodeInternal, "update user"))
+		return
+	}
+	if changedName {
+		h.auditUser(u.ID, "user.update", map[string]string{"user_id": uid.String()})
+	}
+	if changedPass {
+		h.auditUser(u.ID, "user.password.reset", map[string]string{"user_id": uid.String()})
+	}
+	if changedAdmin {
 		h.auditUser(u.ID, "user.admin.toggle",
-			map[string]string{"user_id": uid.String(), "is_admin": strconv.FormatBool(*req.IsAdmin)})
+			map[string]string{"user_id": uid.String(), "is_admin": strconv.FormatBool(target.IsAdmin)})
 	}
 	dto := newUserDTO(target.ID.String(), target.Email, target.DisplayName)
 	dto.IsAdmin = target.IsAdmin
@@ -249,21 +290,21 @@ func (h *handlers) deleteUser(w http.ResponseWriter, r *http.Request) {
 		respondError(w, proto.Err(404, proto.CodeUserNotFound, "user not found"))
 		return
 	}
-	target, err := h.st.Q().GetUserByID(r.Context(), uid)
-	if err != nil {
-		respondError(w, proto.Err(404, proto.CodeUserNotFound, "user not found"))
-		return
-	}
+	var target sqlc.User
 	err = func() error {
 		tx, terr := h.st.Pool().Begin(r.Context())
 		if terr != nil {
 			return terr
 		}
-		defer tx.Rollback(r.Context())
+		defer tx.Rollback(r.Context()) //nolint:errcheck
 		q := sqlc.New(tx)
-		// 最后 admin 保护与 is_admin 撤销共用串行域（同 advisory 锁）。
+		// 先拿全局 advisory 锁再读目标行，消除并发提权后删光最后 admin 的 TOCTOU。
 		if _, terr := tx.Exec(r.Context(),
 			`SELECT pg_advisory_xact_lock(hashtextextended('users:is_admin', 0))`); terr != nil {
+			return terr
+		}
+		target, terr = q.GetUserByID(r.Context(), uid)
+		if terr != nil {
 			return terr
 		}
 		if target.IsAdmin {
@@ -283,7 +324,6 @@ func (h *handlers) deleteUser(w http.ResponseWriter, r *http.Request) {
 		if n > 0 {
 			return &userOwnsNodesErr{}
 		}
-		// 团队集群（已有其他现任 owner）过户 owner_id，避免被误删或触发 FK 冲突。
 		if _, terr := q.TransferOwnedClusters(r.Context(), uid); terr != nil {
 			return terr
 		}
@@ -297,6 +337,9 @@ func (h *handlers) deleteUser(w http.ResponseWriter, r *http.Request) {
 	}()
 	switch {
 	case err == nil:
+	case errors.Is(err, pgx.ErrNoRows):
+		respondError(w, proto.Err(404, proto.CodeUserNotFound, "user not found"))
+		return
 	case errors.Is(err, errLastAdmin):
 		respondError(w, proto.Err(400, proto.CodeLastAdmin, "cannot delete the last admin"))
 		return

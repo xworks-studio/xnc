@@ -34,6 +34,9 @@ type Manager struct {
 
 	mu       sync.Mutex
 	sessions map[string]*session
+	// expired 仅保存 Opening 超时后短期保留的 session ID → 回收时刻，
+	// 供 attach 返回 410 SESSION_EXPIRED，而不污染活跃会话表/配额/租约/admin kill。
+	expired map[string]time.Time
 
 	// —— shell 会话治理（Phase 3）。New 设默认值，router 构造后按 config 覆写；
 	// 0 值 = 不限。会话创建时快照到 session（janitor 只读会话内副本）。
@@ -58,10 +61,6 @@ type Manager struct {
 	// lastActivity）；janitor 扫描时发现持有者 >TTL 无信令活动即撤销
 	// （会话保留 = view-only；测试可缩短）。
 	DesktopLeaseTTL time.Duration
-
-	// DesktopStealCooldown：显式接管（TakeDesktopControl 抢他人活约）后的
-	// 防抖窗口——窗口内第三个会话再抢会被拒（防两人对点互抢；测试可缩短）。
-	DesktopStealCooldown time.Duration
 
 	// RelayOrphanTimeout：经外置 relay 路由（MarkRelayRouted 停掉了 Opening
 	// TTL）且无专属 idle 策略的会话（exec/file/tunnel）的孤儿回收兜底阈值。
@@ -126,11 +125,10 @@ type Session session
 // 控制权流转（takeControl/releaseControl）与被动授予共用此表：
 // UserID 供 controlState 广播解析持有者名字；LastStealAt 是接管防抖。
 type desktopLease struct {
-	SessionID   string
-	LeaseID     string
-	UserID      uuid.UUID
-	TakenAt     time.Time
-	LastStealAt time.Time
+	SessionID string
+	LeaseID   string
+	UserID    uuid.UUID
+	TakenAt   time.Time
 }
 
 type CreateResult struct {
@@ -149,15 +147,15 @@ type CreateResult struct {
 func New(reg *registry.Registry, log *slog.Logger) *Manager {
 	m := &Manager{
 		reg: reg, log: log, sessions: map[string]*session{},
+		expired:       map[string]time.Time{},
 		desktopLeases: map[uuid.UUID]*desktopLease{},
 		ShellPerNode:  10, ShellIdleTimeout: 30 * time.Minute, ShellMaxLifetime: 8 * time.Hour,
-		CuPerNode:    2,
-		DesktopPerNode: 8, DesktopIdleTimeout: 5 * time.Minute, DesktopLeaseTTL: 60 * time.Second,
-		DesktopStealCooldown: 3 * time.Second,
-		RelayOrphanTimeout:   3 * time.Minute,
-		janitorInterval:      janitorDefaultInterval,
-		stopJanitor:          make(chan struct{}),
-		kickJanitor:          make(chan struct{}, 1),
+		CuPerNode:          2,
+		DesktopPerNode:     8, DesktopIdleTimeout: 5 * time.Minute, DesktopLeaseTTL: 60 * time.Second,
+		RelayOrphanTimeout: 3 * time.Minute,
+		janitorInterval:    janitorDefaultInterval,
+		stopJanitor:        make(chan struct{}),
+		kickJanitor:        make(chan struct{}, 1),
 	}
 	go m.janitorLoop()
 	return m
@@ -236,6 +234,7 @@ func (m *Manager) create(nodeID, userID uuid.UUID, kind string, params json.RawM
 		}
 	}
 	m.sessions[s.ID] = s
+	s.ttl = time.AfterFunc(openingTTL, func() { m.expire(s) })
 	var res CreateResult
 	if kind == proto.KindDesktop && allowDesktopLease {
 		// per-node lease 仲裁（spec §11.1）：RTV 后 lease 为 server 侧簿记
@@ -246,7 +245,6 @@ func (m *Manager) create(nodeID, userID uuid.UUID, kind string, params json.RawM
 		}
 	}
 	m.mu.Unlock()
-	s.ttl = time.AfterFunc(openingTTL, func() { m.expire(s) })
 	res.Session, res.AgentToken, res.ClientToken = (*Session)(s), s.agentToken, s.clientToken
 	res.ExpiresAt, res.ClientPath = s.expiresAt, "/api/session/"+s.ID
 	return &res, nil
@@ -271,68 +269,6 @@ func (m *Manager) grantDesktopLeaseLocked(s *session, now time.Time) (string, bo
 	return leaseID, true
 }
 
-// holderAliveLocked 判定当前约的持有者会话是否存在且 TTL 内有信令活动。
-func (m *Manager) holderAliveLocked(nodeID uuid.UUID, now time.Time) bool {
-	l := m.desktopLeases[nodeID]
-	if l == nil {
-		return false
-	}
-	holder, ok := m.sessions[l.SessionID]
-	return ok && holder.ID == l.SessionID &&
-		now.Sub(time.Unix(0, holder.lastActivity.Load())) <= m.DesktopLeaseTTL
-}
-
-// TakeDesktopControl 显式接管节点控制权（viewer takeControl 消息）。
-// 语义：自己已持有 = 幂等成功；空闲/持有者失活 = 授予；他人活约在手 =
-// 抢占（运营工具 last-take-wins），但 DesktopStealCooldown 窗口内拒绝
-// （防对点互抢）。返回 reason 供 controlResult 回执。
-func (m *Manager) TakeDesktopControl(nodeID uuid.UUID, sessionID string, now time.Time) (ok bool, reason string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	s, ok := m.sessions[sessionID]
-	if !ok || s.ID != sessionID {
-		return false, "no-session"
-	}
-	l := m.desktopLeases[nodeID]
-	if l == nil {
-		m.desktopLeases[nodeID] = &desktopLease{
-			SessionID: sessionID, LeaseID: newToken()[:16], UserID: s.UserID, TakenAt: now,
-		}
-		return true, "granted"
-	}
-	if l.SessionID == sessionID {
-		return true, "held" // 幂等（传输层切换重连后重取）
-	}
-	if m.holderAliveLocked(nodeID, now) {
-		if now.Sub(l.LastStealAt) < m.DesktopStealCooldown {
-			return false, "cooldown"
-		}
-		l.LastStealAt = now
-	}
-	l.SessionID, l.UserID, l.TakenAt = sessionID, s.UserID, now
-	return true, "taken"
-}
-
-// ReleaseDesktopControl 显式释放（仅持有者有效；非持有者 = 无操作）。
-func (m *Manager) ReleaseDesktopControl(nodeID uuid.UUID, sessionID string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if l := m.desktopLeases[nodeID]; l != nil && l.SessionID == sessionID {
-		delete(m.desktopLeases, nodeID)
-	}
-}
-
-// DesktopControlOf 返回节点当前控制权归属（session 空串 = 空闲）。
-// controlState 广播用：UserID 供 api 层解析持有者显示名。
-func (m *Manager) DesktopControlOf(nodeID uuid.UUID) (sessionID string, userID uuid.UUID) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if l := m.desktopLeases[nodeID]; l != nil {
-		return l.SessionID, l.UserID
-	}
-	return "", uuid.UUID{}
-}
-
 // DesktopLeaseOf 返回某节点当前输入约持有者（测试/观测；无活约 = 零值）。
 // relay 的 input 门控以本表为准：仅持有会话的输入消息放行到 host。
 func (m *Manager) DesktopLeaseOf(nodeID uuid.UUID) (sessionID, leaseID string) {
@@ -344,8 +280,8 @@ func (m *Manager) DesktopLeaseOf(nodeID uuid.UUID) (sessionID, leaseID string) {
 	return "", ""
 }
 
-// expire Opening 超时终局：未粘合即关闭。expiresAt 压到过去让 attach 的
-// 过期检查返回 410；表项保留 expiredRetention 后延迟回收。
+// expire Opening 超时终局：立即从活跃表移除并登记到 expired 墓碑表，
+// 避免滞留活跃表污染配额/租约/admin kill，同时保留迟到 attach 的 410 语义。
 func (m *Manager) expire(s *session) {
 	m.mu.Lock()
 	if s.glued {
@@ -353,13 +289,9 @@ func (m *Manager) expire(s *session) {
 		return
 	}
 	s.expiresAt = time.Now()
+	m.expired[s.ID] = time.Now().Add(expiredRetention)
 	m.mu.Unlock()
-	m.close(s, "opening-timeout", false)
-	time.AfterFunc(expiredRetention, func() {
-		m.mu.Lock()
-		delete(m.sessions, s.ID)
-		m.mu.Unlock()
-	})
+	m.close(s, "opening-timeout", true)
 }
 
 // shortenOpeningTTL 仅供测试缩短 Opening TTL。
@@ -394,6 +326,13 @@ func (m *Manager) attach(side, sessionID, token string, ws *websocket.Conn) *pro
 	m.mu.Lock()
 	s, ok := m.sessions[sessionID]
 	if !ok {
+		if until, wasExp := m.expired[sessionID]; wasExp {
+			if time.Now().Before(until) {
+				m.mu.Unlock()
+				return proto.Err(410, proto.CodeSessionExpired, "session expired")
+			}
+			delete(m.expired, sessionID)
+		}
 		m.mu.Unlock()
 		return proto.Err(404, proto.CodeSessionNotFound, "session not found")
 	}
@@ -455,68 +394,16 @@ func (m *Manager) AttachClient(sessionID, token string, ws *websocket.Conn) *pro
 	return m.attach("client", sessionID, token, ws)
 }
 
-// sessionByClientToken 按 client token 定位会话（RTV viewer 腿无路径 id）。
-// 调用方持 mu。命中已消耗 token 时返回该会话（clientToken=="" 形态）供
-// 调用方回 401 重放识别。
-func (m *Manager) sessionByClientToken(token string) *session {
-	for _, s := range m.sessions {
-		if s.clientToken != "" && token == s.clientToken {
-			return s
-		}
-	}
-	if token != "" {
-		for _, s := range m.sessions {
-			if s.clientToken == "" && s.usedClientToken == token {
-				return s
-			}
-		}
-	}
-	return nil
-}
-
-// AttachClientRTV — RTV desktop viewer 粘合（经 rtv WT/WS 腿，无会话 WS）。
-// client token 单用途语义与 attach(client) 同（重放 401）；desktop 会话无
-// agent WS 侧，client 侧到达即 glue（停 Opening TTL）。
-func (m *Manager) AttachClientRTV(token string) (uuid.UUID, string, *proto.APIError) {
-	if token == "" {
-		return uuid.Nil, "", proto.Err(401, proto.CodeUnauthorized, "missing session token")
-	}
-	m.mu.Lock()
-	s := m.sessionByClientToken(token)
-	if s == nil {
-		m.mu.Unlock()
-		return uuid.Nil, "", proto.Err(404, proto.CodeSessionNotFound, "session not found")
-	}
-	if time.Now().After(s.expiresAt) {
-		m.mu.Unlock()
-		return uuid.Nil, "", proto.Err(410, proto.CodeSessionExpired, "session expired")
-	}
-	_ = s.clientToken
-	// RTV viewer 的 token 允许重附（不烧毁）：WT 握手失败后的 WS 兜底会用
-	// 同一 token 重连（单用途烧毁曾把传输回退变成 401 死路，生产实测）。
-	// 会话仍按"一个 viewer 会话"建模；relay 侧另有 node/lease 门控。
-	if !s.glued {
-		s.glued = true
-		if s.ttl != nil {
-			s.ttl.Stop()
-		}
-	}
-	m.mu.Unlock()
-	s.lastActivity.Store(time.Now().UnixNano())
-	return s.NodeID, s.ID, nil
-}
-
 // TouchActivity 刷新会话 lastActivity（RTV viewer 控制流量：janitor 的
 // desktop idle 关闭与 lease TTL 撤约判据）。
 func (m *Manager) TouchActivity(sessionID string) {
 	m.mu.Lock()
 	s := m.sessions[sessionID]
 	if s != nil && !s.glued && s.Kind == proto.KindDesktop {
-		// relay-plane：viewer 不再经 AttachClientRTV 粘合（票据验签在
-		// relay 侧离线完成），首个 viewer 控制帧即视为粘合——否则 60s
-		// Opening TTL 会把正常在看的会话当"未粘合"收掉（真机验收踩坑：
-		// 首个 viewer 在 60s 内没问题，重连/晚到的 viewer 401）。
 		s.glued = true
+		if s.ttl != nil {
+			s.ttl.Stop()
+		}
 	}
 	m.mu.Unlock()
 	if s != nil {
@@ -646,6 +533,11 @@ func (m *Manager) sweep(now time.Time) {
 	}
 	var expire []expiration
 	m.mu.Lock()
+	for id, until := range m.expired {
+		if now.After(until) {
+			delete(m.expired, id)
+		}
+	}
 	// desktop lease TTL 撤销（spec §11.1）：持有者 >TTL 无信令活动 → 撤约
 	// （会话保留 = view-only；janitor 周期 30s < TTL 60s 兜底）。
 	for nodeID, l := range m.desktopLeases {

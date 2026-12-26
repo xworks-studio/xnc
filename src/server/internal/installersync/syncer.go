@@ -114,7 +114,7 @@ func (s *Syncer) tick(ctx context.Context) {
 }
 
 func (s *Syncer) syncOnce(ctx context.Context) error {
-	rels, changed, err := s.listReleases(ctx)
+	rels, changed, newETag, err := s.listReleases(ctx)
 	if err != nil {
 		return err
 	}
@@ -139,28 +139,33 @@ func (s *Syncer) syncOnce(ctx context.Context) error {
 			latest[ch] = r
 		}
 	}
+	allOK := true
 	for _, ch := range []string{"stable", "dev"} { // 固定顺序，日志稳定
 		r, ok := latest[ch]
 		if !ok {
 			continue
 		}
 		if err := s.syncRelease(ctx, ch, r); err != nil {
-			// 单频道失败不拖累另一频道；下一轮重试。
+			allOK = false
+			// 单频道失败不拖累另一频道；暂不推进 ETag 以确保下轮重试。
 			s.log.Error("installer sync release", "channel", ch, "tag", r.TagName, "err", err)
 		}
+	}
+	if allOK && newETag != "" {
+		s.etag = newETag
 	}
 	return nil
 }
 
 // listReleases — GET /repos/{repo}/releases（覆盖 stable+prerelease，一次
 // 调用两频道共用）。携带 If-None-Match：304 时 GitHub 不计限额。
-func (s *Syncer) listReleases(ctx context.Context) ([]ghRelease, bool, error) {
+func (s *Syncer) listReleases(ctx context.Context) ([]ghRelease, bool, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, apiTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
 		s.apiBase+"/repos/"+s.repo+"/releases?per_page="+fmt.Sprint(listPageSize), nil)
 	if err != nil {
-		return nil, false, err
+		return nil, false, "", err
 	}
 	s.prepare(req)
 	if s.etag != "" {
@@ -168,30 +173,28 @@ func (s *Syncer) listReleases(ctx context.Context) ([]ghRelease, bool, error) {
 	}
 	resp, err := s.hc.Do(req)
 	if err != nil {
-		return nil, false, err
+		return nil, false, "", err
 	}
 	defer resp.Body.Close()
 	switch {
 	case resp.StatusCode == http.StatusNotModified:
-		return nil, false, nil
+		return nil, false, "", nil
 	case resp.StatusCode != http.StatusOK:
-		return nil, false, fmt.Errorf("list releases: %s", resp.Status)
+		return nil, false, "", fmt.Errorf("list releases: %s", resp.Status)
 	}
 	var rels []ghRelease
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&rels); err != nil {
-		return nil, false, fmt.Errorf("decode releases: %w", err)
+		return nil, false, "", fmt.Errorf("decode releases: %w", err)
 	}
-	s.etag = resp.Header.Get("ETag")
-	return rels, true, nil
+	return rels, true, resp.Header.Get("ETag"), nil
 }
 
 // syncRelease — 单频道最新一条：本地已有（release 行 + setup 制品俱在）
-// 则跳过（幂等 + 免下载快路径）；否则下载校验后事务入库。release 行在
-// 而制品缺席（历史直传路径可能留下的半截行）会触发重新拉取补全（自愈）。
+// 则跳过（幂等 + 免下载快路径）；否则下载校验后事务入库。
 func (s *Syncer) syncRelease(ctx context.Context, channel string, r ghRelease) error {
 	version := strings.TrimPrefix(r.TagName, "v")
 	if existing, err := s.st.Q().GetReleaseByVersion(ctx, version); err == nil {
-		if _, aerr := s.st.Q().GetArtifact(ctx, sqlc.GetArtifactParams{
+		if _, aerr := s.st.Q().GetArtifactMeta(ctx, sqlc.GetArtifactMetaParams{
 			ReleaseID: existing.ID, Name: setupArtifactName,
 		}); aerr == nil {
 			return nil

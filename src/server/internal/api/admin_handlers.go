@@ -64,16 +64,22 @@ func (h *handlers) deleteCluster(w http.ResponseWriter, r *http.Request) {
 		respondError(w, apiErr)
 		return
 	}
-	if n, err := h.st.Q().CountNodesInCluster(r.Context(), c.ID); err != nil {
-		respondError(w, proto.Err(500, proto.CodeInternal, "count nodes"))
-		return
-	} else if n > 0 {
-		respondError(w, proto.Err(409, proto.CodeClusterNotEmpty,
-			"cluster still has nodes; disable or remove them first"))
+	// 原子条件软删：避免 check-then-delete 与并发节点注册/搬迁竞态。
+	tag, err := h.st.Pool().Exec(r.Context(),
+		`UPDATE clusters SET deleted_at = now()
+		 WHERE id = $1 AND deleted_at IS NULL
+		   AND NOT EXISTS (SELECT 1 FROM nodes WHERE cluster_id = $1)`, c.ID)
+	if err != nil {
+		respondError(w, proto.Err(500, proto.CodeInternal, "delete cluster"))
 		return
 	}
-	if _, err := h.st.Q().SoftDeleteCluster(r.Context(), c.ID); err != nil {
-		respondError(w, proto.Err(500, proto.CodeInternal, "delete cluster"))
+	if tag.RowsAffected() == 0 {
+		if n, cerr := h.st.Q().CountNodesInCluster(r.Context(), c.ID); cerr == nil && n > 0 {
+			respondError(w, proto.Err(409, proto.CodeClusterNotEmpty,
+				"cluster still has nodes; disable or remove them first"))
+			return
+		}
+		respondError(w, proto.Err(404, proto.CodeClusterNotFound, "cluster not found"))
 		return
 	}
 	u := auth.UserFrom(r.Context())

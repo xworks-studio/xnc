@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"io"
 	"time"
 
@@ -90,7 +91,10 @@ func copyBuf(w io.WriteCloser, r io.Reader, buf []byte) (int64, error) {
 			}
 		}
 		if er != nil {
-			return n, nil // io.EOF 属正常（帧数据读完）
+			if errors.Is(er, io.EOF) {
+				return n, nil
+			}
+			return n, er
 		}
 	}
 }

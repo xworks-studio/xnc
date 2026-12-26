@@ -1,7 +1,6 @@
 package api
 
 import (
-	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -191,7 +190,7 @@ func (h *handlers) desktopStart(w http.ResponseWriter, r *http.Request) {
 	if !canControl {
 		auditExtra = map[string]string{"viewOnly": "true"}
 	}
-	h.startSessionWithMinRole(w, r, "viewer", proto.KindDesktop, params, "desktop.open", "desktop.close",
+	h.startSessionForNode(w, r, nodeUUID, role, proto.KindDesktop, params, "desktop.open", "desktop.close",
 		map[string]any{"wtUrl": wtURL, "wsUrl": wsURL, "viewOnly": !canControl},
 		auditExtra,
 		func(res *session.CreateResult) map[string]any {
@@ -234,17 +233,14 @@ func (h *handlers) desktopStart(w http.ResponseWriter, r *http.Request) {
 		})
 }
 
-// viewerName 解析当前用户的显示名（随 viewer 票走——relay 无 DB，
-// controlState 广播的名字只能来自签发时）。回退 email。
+// viewerName 解析当前用户的显示名（直接使用 auth.Middleware 已加载的用户行，
+// 避免重复查询数据库）。回退 email。
 func (h *handlers) viewerName(r *http.Request) string {
 	u := auth.UserFrom(r.Context())
-	name := u.Email
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	if usr, err := h.st.Q().GetUserByID(ctx, u.ID); err == nil && usr.DisplayName != "" {
-		name = usr.DisplayName
+	if u.DisplayName != "" {
+		return u.DisplayName
 	}
-	return name
+	return u.Email
 }
 
 // relayDisplayHost 从 relay 注册端点集取 sdata 端点的域名（面板展示用；

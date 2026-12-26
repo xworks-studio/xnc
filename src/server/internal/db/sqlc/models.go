@@ -39,14 +39,14 @@ type ClusterMember struct {
 }
 
 type EnrollmentToken struct {
-	ID        uuid.UUID `json:"id"`
-	ClusterID uuid.UUID `json:"cluster_id"`
-	TokenHash string    `json:"token_hash"`
-	ExpiresAt time.Time `json:"expires_at"`
-	MaxUses   int32     `json:"max_uses"`
-	UsedCount int32     `json:"used_count"`
-	CreatedBy uuid.UUID `json:"created_by"`
-	CreatedAt time.Time `json:"created_at"`
+	ID        uuid.UUID   `json:"id"`
+	ClusterID uuid.UUID   `json:"cluster_id"`
+	TokenHash string      `json:"token_hash"`
+	ExpiresAt time.Time   `json:"expires_at"`
+	MaxUses   int32       `json:"max_uses"`
+	UsedCount int32       `json:"used_count"`
+	CreatedBy pgtype.UUID `json:"created_by"`
+	CreatedAt time.Time   `json:"created_at"`
 }
 
 type Node struct {

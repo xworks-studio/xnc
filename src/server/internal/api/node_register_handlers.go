@@ -75,7 +75,7 @@ func (h *handlers) userRegisterNode(w http.ResponseWriter, r *http.Request) {
 		Hostname: req.Hostname, MachineID: req.MachineID,
 		OSVersion: req.OSVersion, AgentVersion: req.AgentVersion,
 		PublicKey: req.PublicKey, Platform: req.Platform,
-	}, nil, allowAdopt, "register", u.ID)
+	}, nil, allowAdopt, "register", pgUUID(u.ID))
 	if apiErr != nil {
 		respondError(w, apiErr)
 		return

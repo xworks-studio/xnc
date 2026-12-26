@@ -74,6 +74,38 @@ func (q *Queries) GetArtifact(ctx context.Context, arg GetArtifactParams) (Relea
 	return i, err
 }
 
+const getArtifactMeta = `-- name: GetArtifactMeta :one
+SELECT id, release_id, name, sha256, size, created_at FROM release_artifacts WHERE release_id = $1 AND name = $2
+`
+
+type GetArtifactMetaParams struct {
+	ReleaseID uuid.UUID `json:"release_id"`
+	Name      string    `json:"name"`
+}
+
+type GetArtifactMetaRow struct {
+	ID        uuid.UUID `json:"id"`
+	ReleaseID uuid.UUID `json:"release_id"`
+	Name      string    `json:"name"`
+	Sha256    string    `json:"sha256"`
+	Size      int64     `json:"size"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+func (q *Queries) GetArtifactMeta(ctx context.Context, arg GetArtifactMetaParams) (GetArtifactMetaRow, error) {
+	row := q.db.QueryRow(ctx, getArtifactMeta, arg.ReleaseID, arg.Name)
+	var i GetArtifactMetaRow
+	err := row.Scan(
+		&i.ID,
+		&i.ReleaseID,
+		&i.Name,
+		&i.Sha256,
+		&i.Size,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
 const getLatestReleaseByChannel = `-- name: GetLatestReleaseByChannel :one
 SELECT id, version, notes, created_at, channel FROM releases WHERE channel = $1 ORDER BY created_at DESC LIMIT 1
 `

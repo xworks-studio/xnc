@@ -15,11 +15,16 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strconv"
 
 	"xnc/proto"
 	"xnc/server/internal/db/sqlc"
 )
+
+// validPublicHost 严格限制 /install.sh 与 /installer.json 中的 Host 头字符集，
+// 防止通过 RFC 3986 子分隔符（$()/;& 等）在 shell 脚本中注入命令。
+var validPublicHost = regexp.MustCompile(`^[A-Za-z0-9.\-:[\]]+$`)
 
 // 制品固定命名。
 const (
@@ -64,10 +69,21 @@ func (h *handlers) latestInstallerArtifact(ctx context.Context, channel, artifac
 	return rel, art, nil
 }
 
-// setupDownload — GET /installer?channel=stable|dev&platform=：频道最新安装
-// 制品直流。URL 保持短稳定（agent 更新契约不变），正式文件名经
-// Content-Disposition 下发（Windows：XNC-Installer[-dev]-<version>.exe；
-// Linux：xnc-linux-amd64[-dev]-<version>.tar.gz）。
+// latestInstallerArtifactMeta 仅查元数据（不拉取数十 MB 的 BYTEA 正文）。
+func (h *handlers) latestInstallerArtifactMeta(ctx context.Context, channel, artifact string) (sqlc.Release, sqlc.GetArtifactMetaRow, *proto.APIError) {
+	rel, err := h.st.Q().GetLatestReleaseByChannel(ctx, channel)
+	if err != nil {
+		return rel, sqlc.GetArtifactMetaRow{}, proto.Err(404, "NOT_FOUND", "no releases")
+	}
+	art, err := h.st.Q().GetArtifactMeta(ctx, sqlc.GetArtifactMetaParams{ReleaseID: rel.ID, Name: artifact})
+	if err != nil {
+		return rel, sqlc.GetArtifactMetaRow{}, proto.Err(404, "NOT_FOUND", "no "+artifact+" artifact")
+	}
+	return rel, art, nil
+}
+
+// setupDownload — GET/HEAD /installer?channel=stable|dev&platform=：频道最新安装
+// 制品直流（HEAD 仅查元数据，绝不读取 BYTEA 正文）。
 func (h *handlers) setupDownload(w http.ResponseWriter, r *http.Request) {
 	channel, ok := setupChannel(r)
 	if !ok {
@@ -75,36 +91,44 @@ func (h *handlers) setupDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	platform := r.URL.Query().Get("platform")
-	rel, art, aerr := h.latestInstallerArtifact(r.Context(), channel, installerArtifactFor(platform))
-	if aerr != nil {
-		respondError(w, aerr)
-		return
-	}
+	artifact := installerArtifactFor(platform)
 	suffix := ""
 	if channel == "dev" {
 		suffix = "-dev"
 	}
-	var filename string
-	if platform == "linux" {
-		filename = fmt.Sprintf("%s%s-%s.tar.gz", linuxInstallerBase, suffix, rel.Version)
-	} else {
-		filename = fmt.Sprintf("XNC-Installer%s-%s.exe", suffix, rel.Version)
+	makeFilename := func(version string) string {
+		if platform == "linux" {
+			return fmt.Sprintf("%s%s-%s.tar.gz", linuxInstallerBase, suffix, version)
+		}
+		return fmt.Sprintf("XNC-Installer%s-%s.exe", suffix, version)
+	}
+	if r.Method == http.MethodHead {
+		rel, meta, aerr := h.latestInstallerArtifactMeta(r.Context(), channel, artifact)
+		if aerr != nil {
+			respondError(w, aerr)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="`+makeFilename(rel.Version)+`"`)
+		w.Header().Set("Content-Length", strconv.FormatInt(meta.Size, 10))
+		w.Header().Set("X-Xnc-Sha256", meta.Sha256)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	rel, art, aerr := h.latestInstallerArtifact(r.Context(), channel, artifact)
+	if aerr != nil {
+		respondError(w, aerr)
+		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+	w.Header().Set("Content-Disposition", `attachment; filename="`+makeFilename(rel.Version)+`"`)
 	w.Header().Set("Content-Length", strconv.FormatInt(art.Size, 10))
 	w.Header().Set("X-Xnc-Sha256", art.Sha256)
 	w.WriteHeader(http.StatusOK)
-	if r.Method == http.MethodHead {
-		return
-	}
 	_, _ = w.Write(art.Data)
 }
 
-// setupManifest — GET /installer.json?channel=&platform=：动态版本清单。url
-// 为同源绝对地址（scheme 推导与 wsBaseURL 同法：X-Forwarded-Proto > r.TLS
-// > 明文），指向 /installer?channel=<ch>[&platform=]，curl -L / 浏览器 /
-// 编排工具可直接消费。Linux agent 的 updater 轮询自动带 platform=linux。
+// setupManifest — GET /installer.json?channel=&platform=：动态版本清单（仅查元数据）。
 func (h *handlers) setupManifest(w http.ResponseWriter, r *http.Request) {
 	channel, ok := setupChannel(r)
 	if !ok {
@@ -112,7 +136,7 @@ func (h *handlers) setupManifest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	platform := r.URL.Query().Get("platform")
-	rel, art, aerr := h.latestInstallerArtifact(r.Context(), channel, installerArtifactFor(platform))
+	rel, art, aerr := h.latestInstallerArtifactMeta(r.Context(), channel, installerArtifactFor(platform))
 	if aerr != nil {
 		respondError(w, aerr)
 		return
@@ -136,14 +160,15 @@ func (h *handlers) setupManifest(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// installScript — GET /install.sh?channel=：Linux 一键安装脚本（对标
-// `curl -L https://xnc.app/install.sh | sudo bash`）。脚本自含清单拉取 +
-// sha256 校验 + 解压 + 执行制品内 install.sh（幂等：安装=升级）；经
-// /installer.json?platform=linux 动态解析版本，发布后秒级生效。
+// installScript — GET /install.sh?channel=：Linux 一键安装脚本。
 func (h *handlers) installScript(w http.ResponseWriter, r *http.Request) {
 	channel, ok := setupChannel(r)
 	if !ok {
 		respondError(w, proto.Err(404, "NOT_FOUND", "unknown channel"))
+		return
+	}
+	if !validPublicHost.MatchString(r.Host) {
+		respondError(w, proto.Err(400, proto.CodeInternal, "invalid host header"))
 		return
 	}
 	scheme := "http"
@@ -169,12 +194,12 @@ fetch() {
 	else wget -q "$1" -O "$2"; fi
 }
 
-fetch "%s/installer.json?channel=%s&platform=linux" "$TMP/installer.json"
+fetch '%s/installer.json?channel=%s&platform=linux' "$TMP/installer.json"
 VERSION=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$TMP/installer.json" | head -1)
 SHA256=$(sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$TMP/installer.json" | head -1)
 [ -n "$VERSION" ] && [ -n "$SHA256" ] || { echo "bad installer manifest" >&2; exit 1; }
 
-fetch "%s/installer?channel=%s&platform=linux" "$TMP/xnc.tar.gz"
+fetch '%s/installer?channel=%s&platform=linux' "$TMP/xnc.tar.gz"
 echo "$SHA256  $TMP/xnc.tar.gz" | sha256sum -c - >/dev/null || { echo "sha256 mismatch" >&2; exit 1; }
 
 tar xzf "$TMP/xnc.tar.gz" -C "$TMP"

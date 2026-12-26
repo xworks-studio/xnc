@@ -53,41 +53,6 @@ func (q *Queries) GetRelayByPubkey(ctx context.Context, pubkey string) (Relay, e
 	return i, err
 }
 
-const listActiveRelays = `-- name: ListActiveRelays :many
-SELECT id, pubkey, region, endpoints, max_sessions, max_mbps_out, version, status, created_at, last_seen_at FROM relays WHERE status = 'active' ORDER BY created_at
-`
-
-func (q *Queries) ListActiveRelays(ctx context.Context) ([]Relay, error) {
-	rows, err := q.db.Query(ctx, listActiveRelays)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []Relay
-	for rows.Next() {
-		var i Relay
-		if err := rows.Scan(
-			&i.ID,
-			&i.Pubkey,
-			&i.Region,
-			&i.Endpoints,
-			&i.MaxSessions,
-			&i.MaxMbpsOut,
-			&i.Version,
-			&i.Status,
-			&i.CreatedAt,
-			&i.LastSeenAt,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const listRelays = `-- name: ListRelays :many
 SELECT id, pubkey, region, endpoints, max_sessions, max_mbps_out, version, status, created_at, last_seen_at FROM relays ORDER BY created_at
 `

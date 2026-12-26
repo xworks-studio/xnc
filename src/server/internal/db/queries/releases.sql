@@ -18,6 +18,9 @@ SELECT * FROM releases WHERE version = $1;
 -- name: GetArtifact :one
 SELECT * FROM release_artifacts WHERE release_id = $1 AND name = $2;
 
+-- name: GetArtifactMeta :one
+SELECT id, release_id, name, sha256, size, created_at FROM release_artifacts WHERE release_id = $1 AND name = $2;
+
 -- name: GetLatestReleaseByChannel :one
 SELECT * FROM releases WHERE channel = $1 ORDER BY created_at DESC LIMIT 1;
 
