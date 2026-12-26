@@ -4,7 +4,27 @@
 //! shard = 完整包字节（34B 头 + payload）；发送端不填充短包（解码端补零运算）。
 //! 模型移植自 moonlight-common-c 的 NV_VIDEO_PACKET + RtpVideoQueue FEC 编码侧。
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
 use crate::rs::Rs;
+
+const RS_CACHE_CAP: usize = 64;
+
+fn cached_rs(k: usize, r: usize) -> Arc<Rs> {
+    static CACHE: OnceLock<Mutex<HashMap<(usize, usize), Arc<Rs>>>> = OnceLock::new();
+    let mu = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = mu.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(rs) = map.get(&(k, r)) {
+        return rs.clone();
+    }
+    let rs = Arc::new(Rs::new(k, r));
+    if map.len() >= RS_CACHE_CAP {
+        map.clear();
+    }
+    map.insert((k, r), rs.clone());
+    rs
+}
 
 pub const HEADER_LEN: usize = 34;
 pub const MAGIC: [u8; 4] = *b"MVP1";
@@ -33,21 +53,21 @@ pub struct FramePlan {
 /// 计算一帧的切分与 FEC 参数（docs/proto.md §1.2 规则）。
 /// 返回 (plan, 各 block 的数据 payload 切分)。
 pub fn plan_frame(frame_len: usize, fec_percentage: u8) -> FramePlan {
-    // 先按单 block 计算
+    // 先按单 block 计算：仅当 k1 + parity <= MAX_SHARDS_PER_BLOCK 时才走单块，
+    // 防止 k1 接近 255 时 parity 被静默截断。
     let k1 = frame_len.div_ceil(SHARD_PAYLOAD_TARGET).max(1);
-    if k1 <= MAX_SHARDS_PER_BLOCK {
-        let blocks = 1;
-        let k = k1;
-        let r = parity_for(k, fec_percentage).min(MAX_SHARDS_PER_BLOCK - k);
+    let r1 = parity_for(k1, fec_percentage);
+    if k1 + r1 <= MAX_SHARDS_PER_BLOCK {
         return FramePlan {
-            blocks,
-            k: vec![k],
-            r: vec![r],
-            shard_len: vec![HEADER_LEN + actual_payload_len(frame_len, k)],
+            blocks: 1,
+            k: vec![k1],
+            r: vec![r1],
+            shard_len: vec![HEADER_LEN + actual_payload_len(frame_len, k1)],
         };
     }
-    // 超单 block 容量 → 均分 ≤4 block
-    let blocks = k1.div_ceil(MAX_SHARDS_PER_BLOCK);
+    // 超单 block 容量 → 按含冗余的 max_k 均分至 ≤4 block
+    let max_k = (MAX_SHARDS_PER_BLOCK * 100 / (100 + fec_percentage as usize)).max(1);
+    let blocks = k1.div_ceil(max_k);
     if blocks > MAX_BLOCKS {
         // 超大帧：跳过 FEC（Sunshine 超大帧禁 FEC 同款行为）
         return FramePlan {
@@ -185,7 +205,7 @@ pub fn build_packets(frame: &[u8], frame_index: u32, codec_id: u8, keyframe: boo
                     v
                 })
                 .collect();
-            let rs = Rs::new(k, r);
+            let rs = cached_rs(k, r);
             for (j, parity) in rs.encode(&padded).into_iter().enumerate() {
                 let mut pkt = vec![0u8; HEADER_LEN + parity.len()];
                 write_header(
@@ -310,8 +330,11 @@ mod tests {
         let p = plan_frame(SHARD_PAYLOAD_TARGET * 10, 20);
         assert_eq!(p.k[0], 10);
         assert_eq!(p.r[0], 2); // ceil(10*20/100)=2
+        let p = plan_frame(SHARD_PAYLOAD_TARGET * 200, 20);
+        assert_eq!(p.blocks, 1); // 200 + 40 = 240 ≤ 255
         let p = plan_frame(SHARD_PAYLOAD_TARGET * 250, 20);
-        assert_eq!(p.blocks, 1); // 250 ≤ 255
+        assert_eq!(p.blocks, 2); // 250 + 50 > 255 -> 拆 2 块保完整校验冗余
+        assert!(p.k.iter().zip(p.r.iter()).all(|(&k, &r)| k + r <= 255));
         let p = plan_frame(SHARD_PAYLOAD_TARGET * 300, 20);
         assert_eq!(p.blocks, 2);
         assert!(p.k.iter().all(|&k| k <= 255));

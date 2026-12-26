@@ -1,10 +1,10 @@
 //! 三线程共享状态：采集线程 / 传输任务 / QoS 与统计任务之间的低锁耦合点。
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{Sender, UnboundedSender};
 
 use crate::stats::Stats;
 
@@ -45,7 +45,7 @@ pub struct Shared {
     pub encoder_meta: Mutex<Option<EncoderMeta>>,
     pub latest_feedback: Mutex<FeedbackSummary>,
     pub stats: Stats,
-    media_tx: Mutex<Option<UnboundedSender<Vec<Vec<u8>>>>>,
+    media_tx: Mutex<Option<Sender<Vec<Vec<u8>>>>>,
     ctrl_tx: Mutex<Option<UnboundedSender<ControlMsg>>>,
 }
 
@@ -72,7 +72,7 @@ impl Shared {
 
     pub fn publish_senders(
         &self,
-        media: UnboundedSender<Vec<Vec<u8>>>,
+        media: Sender<Vec<Vec<u8>>>,
         ctrl: UnboundedSender<ControlMsg>,
     ) {
         *self.media_tx.lock().unwrap() = Some(media);
@@ -93,16 +93,16 @@ impl Shared {
         self.connected.load(Ordering::SeqCst)
     }
 
-    /// 媒体包投递（未连接时丢弃并计数）。
+    /// 媒体包投递（有界通道防内存堆积；未连接/通道满时丢弃并计数）。
     pub fn media_send(&self, packets: Vec<Vec<u8>>) {
-        let bytes: u64 = packets.iter().map(|p| p.len() as u64).sum();
         match &*self.media_tx.lock().unwrap() {
             Some(tx) => {
-                let _ = tx.send(packets);
+                if tx.try_send(packets).is_err() {
+                    self.stats.frames_dropped_disconnected();
+                }
             }
             None => self.stats.frames_dropped_disconnected(),
         }
-        let _ = bytes;
     }
 
     /// 控制消息投递。
@@ -134,18 +134,4 @@ impl Shared {
     pub fn unix_us() -> u64 {
         SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_micros() as u64
     }
-}
-
-/// 帧统计帧（frameStats 消息内容）
-pub struct FrameReport {
-    pub frame_index: u32,
-    pub capture_ms: f64,
-    pub encode_ms: f64,
-    pub bytes: u64,
-    pub keyframe: bool,
-    pub shards: usize,
-}
-
-pub fn fmt_duration(d: Duration) -> u64 {
-    d.as_millis() as u64
 }

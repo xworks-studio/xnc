@@ -17,6 +17,7 @@ const WINDOW: Duration = Duration::from_secs(3);
 
 pub struct QosController {
     last_adjust: Instant,
+    last_loss_rx: u64,
     fec_bad_windows: u32,
     fec_good_windows: u32,
 }
@@ -25,6 +26,7 @@ impl QosController {
     pub fn new() -> Self {
         Self {
             last_adjust: Instant::now(),
+            last_loss_rx: 0,
             fec_bad_windows: 0,
             fec_good_windows: 0,
         }
@@ -48,11 +50,11 @@ impl QosController {
         }
 
         let rtt = fb.rtt_ms.unwrap_or(f64::MAX);
-        let mut fps = shared.fps.load(Ordering::SeqCst);
-        let mut kbps = shared.bitrate_kbs.load(Ordering::SeqCst);
+        let fps = shared.fps.load(Ordering::SeqCst);
+        let kbps = shared.bitrate_kbs.load(Ordering::SeqCst);
         let fps_max = shared.fps_max.load(Ordering::SeqCst);
         let kbps_max = shared.bitrate_max_kbs.load(Ordering::SeqCst);
-        let mut fec = shared.fec_percentage.load(Ordering::SeqCst);
+        let fec = shared.fec_percentage.load(Ordering::SeqCst);
         let (mut nfps, mut nkbps, mut nfec) = (fps, kbps, fec);
         let mut reason = String::new();
 
@@ -78,8 +80,10 @@ impl QosController {
             }
         }
 
-        // FEC：按窗口内 viewer 的不可恢复丢帧上报调节（读取后清零计数）
-        let loss_reports = shared.stats.loss_reports_rx.swap(0, Ordering::SeqCst);
+        // FEC：按窗口内 viewer 的不可恢复丢帧上报增量调节（单调计数差分）
+        let cur_loss = shared.stats.loss_reports_rx.load(Ordering::Relaxed);
+        let loss_reports = cur_loss.saturating_sub(self.last_loss_rx);
+        self.last_loss_rx = cur_loss;
         if loss_reports > 0 {
             self.fec_bad_windows += 1;
             self.fec_good_windows = 0;

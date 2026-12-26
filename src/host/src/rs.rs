@@ -31,12 +31,17 @@ fn tables() -> &'static ([u8; 512], [u8; 256]) {
 }
 
 #[inline]
-fn gf_mul(a: u8, b: u8) -> u8 {
+fn gf_mul_with(exp: &[u8; 512], log: &[u8; 256], a: u8, b: u8) -> u8 {
     if a == 0 || b == 0 {
         return 0;
     }
-    let (exp, log) = tables();
     exp[log[a as usize] as usize + log[b as usize] as usize]
+}
+
+#[inline]
+fn gf_mul(a: u8, b: u8) -> u8 {
+    let (exp, log) = tables();
+    gf_mul_with(exp, log, a, b)
 }
 
 #[inline]
@@ -75,6 +80,7 @@ impl Rs {
     /// 对 k 个定长 shard 生成 r 个 parity shard。
     pub fn encode(&self, data: &[Vec<u8>]) -> Vec<Vec<u8>> {
         assert_eq!(data.len(), self.k);
+        let (exp, log) = tables();
         let shard_len = data[0].len();
         let mut parity = vec![vec![0u8; shard_len]; self.r];
         for (i, row) in self.matrix.iter().enumerate() {
@@ -85,7 +91,7 @@ impl Rs {
                 }
                 let dj = &data[j];
                 for t in 0..shard_len {
-                    p[t] ^= gf_mul(*coef, dj[t]);
+                    p[t] ^= gf_mul_with(exp, log, *coef, dj[t]);
                 }
             }
         }
@@ -97,6 +103,7 @@ impl Rs {
     pub fn recover(&self, shards: &[Option<Vec<u8>>]) -> Option<Vec<Vec<u8>>> {
         let total = self.k + self.r;
         assert_eq!(shards.len(), total);
+        let (exp, log) = tables();
         let survivors: Vec<usize> = (0..total)
             .filter(|&i| shards[i].is_some())
             .take(self.k)
@@ -129,10 +136,10 @@ impl Rs {
             let inv = gf_inv(m[col][col]);
             if inv != 1 {
                 for c in m[col].iter_mut() {
-                    *c = gf_mul(*c, inv);
+                    *c = gf_mul_with(exp, log, *c, inv);
                 }
                 for b in v[col].iter_mut() {
-                    *b = gf_mul(*b, inv);
+                    *b = gf_mul_with(exp, log, *b, inv);
                 }
             }
             let pivot_row = m[col].clone();
@@ -147,11 +154,11 @@ impl Rs {
                 }
                 for (j, pc) in pivot_row.iter().enumerate() {
                     if *pc != 0 {
-                        m[i][j] ^= gf_mul(c, *pc);
+                        m[i][j] ^= gf_mul_with(exp, log, c, *pc);
                     }
                 }
                 for t in 0..shard_len {
-                    let term = gf_mul(c, pivot_val[t]);
+                    let term = gf_mul_with(exp, log, c, pivot_val[t]);
                     if term != 0 {
                         v[i][t] ^= term;
                     }

@@ -16,8 +16,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::mpsc;
 
 use crate::shared::{ControlMsg, Shared};
 
@@ -42,8 +41,8 @@ pub async fn run(
         None => None,
     };
 
-    let endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().unwrap())
-        .context("bind quic client endpoint")?;
+    let bind_addr: SocketAddr = "0.0.0.0:0".parse().context("parse bind addr")?;
+    let endpoint = quinn::Endpoint::client(bind_addr).context("bind quic client endpoint")?;
 
     let mut backoff = RECONNECT_BACKOFF;
     loop {
@@ -61,10 +60,14 @@ pub async fn run(
         {
             Err(e) => {
                 shared.disconnect();
+                let uptime = t0.elapsed();
+                if uptime >= Duration::from_secs(30) {
+                    backoff = RECONNECT_BACKOFF;
+                }
                 tracing::warn!(
                     ?e,
                     next_retry_ms = backoff.as_millis() as u64,
-                    was_connected_for_ms = t0.elapsed().as_millis() as u64,
+                    was_connected_for_ms = uptime.as_millis() as u64,
                     "connection lost/failed, retrying"
                 );
                 tokio::time::sleep(backoff).await;
@@ -108,37 +111,37 @@ async fn connect_and_serve(
         send_control(&mut ctrl_tx, &config_msg(shared, &meta)).await?;
     }
 
-    // 建立本连接的媒体/控制发送通道，并发布到 Shared 槽位
-    let (media_tx, media_rx) = mpsc::unbounded_channel::<Vec<Vec<u8>>>();
+    // 建立本连接的媒体（有界 8 帧防 OOM）/ 控制发送通道，并发布到 Shared 槽位
+    let (media_tx, media_rx) = mpsc::channel::<Vec<Vec<u8>>>(8);
     let (ctrl_msg_tx, ctrl_msg_rx) = mpsc::unbounded_channel::<ControlMsg>();
     shared.publish_senders(media_tx, ctrl_msg_tx);
     shared.connected.store(true, Ordering::SeqCst);
     shared.stats.session_reconnected();
 
-    let media_task = tokio::spawn(media_sender(conn.clone(), shared.clone(), send_kbps, media_rx));
-    let ctrl_send_task = tokio::spawn(control_sender(ctrl_tx, ctrl_msg_rx));
-    let ctrl_recv_task = tokio::spawn(control_receiver(ctrl_rx_stream, shared.clone()));
+    let mut media_task = tokio::spawn(media_sender(conn.clone(), shared.clone(), send_kbps, media_rx));
+    let mut ctrl_send_task = tokio::spawn(control_sender(ctrl_tx, ctrl_msg_rx));
+    let mut ctrl_recv_task = tokio::spawn(control_receiver(ctrl_rx_stream, shared.clone()));
 
     let res: anyhow::Result<()> = tokio::select! {
-        r = media_task => r.context("media sender task").and_then(|inner| inner),
-        r = ctrl_send_task => r.context("ctrl sender task").and_then(|inner| inner),
-        r = ctrl_recv_task => r.context("ctrl receiver task").and_then(|inner| inner),
+        r = &mut media_task => r.context("media sender task").and_then(|inner| inner),
+        r = &mut ctrl_send_task => r.context("ctrl sender task").and_then(|inner| inner),
+        r = &mut ctrl_recv_task => r.context("ctrl receiver task").and_then(|inner| inner),
     };
+    media_task.abort();
+    ctrl_send_task.abort();
+    ctrl_recv_task.abort();
+    conn.close(0u32.into(), b"closing");
     res
 }
 
-/// 媒体 datagram 发送：令牌桶按 send_kbps 整流，允许 64KB 突发
-/// （Sunshine 批量+pacing 思路；QUIC 自带拥塞控制，此处 pacing 用于平滑突发，
-///   避免 keyframe 瞬时风暴触发路径队列丢弃）。
+/// 媒体 datagram 发送：令牌桶按 send_kbps 整流
 async fn media_sender(
     conn: quinn::Connection,
     shared: Arc<Shared>,
     send_kbps: u32,
-    mut rx: mpsc::UnboundedReceiver<Vec<Vec<u8>>>,
+    mut rx: mpsc::Receiver<Vec<Vec<u8>>>,
 ) -> anyhow::Result<()> {
     let rate = send_kbps as f64 * 1000.0 / 8.0; // bytes/s
-    // 突发上限压到浏览器 QUIC 初始拥塞窗口（~32×MTU≈38KB）之下：64KB
-    // 突发会在新连接上制造即时拥塞/丢弃（首帧变慢，生产实测）。
     let burst = 32.0 * 1024.0;
     let mut tokens = burst;
     let mut last = std::time::Instant::now();
@@ -147,18 +150,19 @@ async fn media_sender(
         tokens = (tokens + now.duration_since(last).as_secs_f64() * rate).min(burst);
         last = now;
         for pkt in packets {
-            while tokens < pkt.len() as f64 {
-                let need = (pkt.len() as f64 - tokens) / rate;
+            let pkt_len = pkt.len();
+            while tokens < pkt_len as f64 {
+                let need = (pkt_len as f64 - tokens) / rate;
                 let sleep = need.clamp(0.0002, 0.05);
                 tokio::time::sleep(Duration::from_secs_f64(sleep)).await;
                 let now2 = std::time::Instant::now();
                 tokens = (tokens + now2.duration_since(last).as_secs_f64() * rate).min(burst);
                 last = now2;
             }
-            tokens -= pkt.len() as f64;
-            conn.send_datagram(Bytes::from(pkt.clone()))
+            tokens -= pkt_len as f64;
+            conn.send_datagram(Bytes::from(pkt))
                 .map_err(|e| anyhow::anyhow!("send_datagram: {e}"))?;
-            shared.stats.media_pkt_sent(pkt.len());
+            shared.stats.media_pkt_sent(pkt_len);
         }
     }
     Err(anyhow::anyhow!("media channel closed"))
@@ -259,7 +263,7 @@ fn config_msg(shared: &Shared, meta: &crate::shared::EncoderMeta) -> serde_json:
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
+        .unwrap_or_default()
         .as_millis() as u64
 }
 
@@ -445,7 +449,3 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCertVerifier {
 fn hex_prefix(b: &[u8]) -> String {
     b.iter().take(4).map(|x| format!("{x:02x}")).collect()
 }
-
-/// 防未使用告警（Mutex 在重构后仅用于类型命名空间）
-#[allow(dead_code)]
-type _Unused = Mutex<()>;

@@ -229,8 +229,8 @@ fn handle_mouse(v: &Value) {
                 (1, false) => MOUSEEVENTF_MIDDLEUP,
                 (2, true) => MOUSEEVENTF_RIGHTDOWN,
                 (2, false) => MOUSEEVENTF_RIGHTUP,
-                (3, true) => MOUSEEVENTF_XDOWN,
-                (3, false) => MOUSEEVENTF_XUP,
+                (3 | 4, true) => MOUSEEVENTF_XDOWN,
+                (3 | 4, false) => MOUSEEVENTF_XUP,
                 _ => return,
             };
             let mouse_data: UINT = if button == 3 { XBUTTON1 as UINT } else if button == 4 { XBUTTON2 as UINT } else { 0 };
