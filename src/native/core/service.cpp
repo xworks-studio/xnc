@@ -135,10 +135,12 @@ void WINAPI ServiceMain(DWORD argc, wchar_t** argv) {
     }
   }
   if (WaitForSingleObject(done, kStopGraceMs) != WAIT_OBJECT_0) {
-    XNC_LOG_ERROR("service: drain exceeded %lums - exiting", kStopGraceMs);
+    XNC_LOG_ERROR("service: drain exceeded %lums - detaching and exiting", kStopGraceMs);
+    if (serve.joinable()) serve.detach();
+  } else {
+    if (serve.joinable()) serve.join();  // g_exit_code is final after join
+    rc = g_exit_code.load();
   }
-  if (serve.joinable()) serve.join();  // g_exit_code is final after join
-  rc = g_exit_code.load();
   CloseHandle(g_stop_event);
   g_stop_event = nullptr;
 
