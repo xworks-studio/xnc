@@ -13,7 +13,6 @@ import (
 	"log/slog"
 	"net"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -22,6 +21,7 @@ import (
 // HostALPN 与 host/src/transport.rs 的 ALPN 常量一致。
 const HostALPN = "xnc-host/1"
 const ctrlFrameMax = 256 * 1024
+const hostAuthTimeout = 10 * time.Second
 
 func (s *Server) serveHostLeg(addr string) error {
 	udp, err := net.ListenUDP("udp", mustResolveUDP(addr))
@@ -37,6 +37,7 @@ func (s *Server) serveHostLeg(addr string) error {
 		return fmt.Errorf("host leg quic listen: %w", err)
 	}
 	s.addrMu.Lock()
+	s.hostListener = listener
 	s.hostAddrInfo = udp.LocalAddr().String()
 	s.addrMu.Unlock()
 	slog.Info("rtv: host leg (raw QUIC) listening", "addr", addr, "alpn", HostALPN)
@@ -79,9 +80,7 @@ func (s *Server) handleHostConn(conn *quic.Conn) {
 		return writeCtrlFrame(stream, v)
 	}
 
-	// 媒体 datagram → 扇出（注册前丢弃：regNode 未置位；以 atomic.Pointer
-	// 跨协程同步，避免与 hello 写 h.NodeID 触发数据竞态）。
-	var regNode atomic.Pointer[string]
+	// 媒体 datagram → 扇出（注册前丢弃：h.active 未置位，热路径无锁判定）。
 	go func() {
 		for {
 			data, err := conn.ReceiveDatagram(ctx)
@@ -89,17 +88,16 @@ func (s *Server) handleHostConn(conn *quic.Conn) {
 				slog.Info("rtv: host datagram loop ended", "remote", remote, "err", err)
 				return
 			}
-			nid := regNode.Load()
-			if nid == nil {
-				continue
-			}
-			if cur := s.Hub.Host(*nid); cur == h {
+			if h.active.Load() {
 				h.fanoutMedia(data)
 			}
 		}
 	}()
 
-	// 控制读取循环（含 hello 注册）
+	// 控制读取循环：首帧必须在 hostAuthTimeout 内完成 hello 认证，
+	// 鉴权前拒绝一切控制帧，认证后拒绝重复 hello 修改 NodeID。
+	authed := false
+	_ = stream.SetReadDeadline(time.Now().Add(hostAuthTimeout))
 	err = readCtrlFrames(stream, func(v json.RawMessage) bool {
 		var m struct {
 			Type   string `json:"type"`
@@ -109,26 +107,26 @@ func (s *Server) handleHostConn(conn *quic.Conn) {
 		}
 		if err := json.Unmarshal(v, &m); err != nil {
 			slog.Warn("rtv: bad host control json", "err", err)
-			return true
+			return authed
 		}
-		switch m.Type {
-		case "hello":
-			if m.Role != "host" {
-				return true
-			}
-			if !s.validateHostHello(m.NodeID, m.Token) {
-				// 无效/未知 token：拒绝注册并断开（防任意顶替劫持）。
-				slog.Warn("rtv: host hello rejected (bad token)", "remote", remote)
+		if !authed {
+			if m.Type != "hello" || m.Role != "host" || !s.validateHostHello(m.NodeID, m.Token) {
+				slog.Warn("rtv: host hello rejected", "remote", remote, "type", m.Type)
 				_ = h.sendControl(mustJSON(map[string]any{
 					"type": "error", "code": "HOST_AUTH_FAILED",
 					"message": "invalid host token for this node",
 				}))
 				return false
 			}
+			_ = stream.SetReadDeadline(time.Time{})
 			h.NodeID = m.NodeID
+			authed = true
 			s.Hub.RegisterHost(m.NodeID, h)
-			nid := m.NodeID
-			regNode.Store(&nid)
+			return true
+		}
+		switch m.Type {
+		case "hello":
+			slog.Warn("rtv: duplicate host hello ignored", "remote", remote, "node", h.NodeID)
 		case "config":
 			h.cacheConfig(v)
 			h.broadcastControl(v)
@@ -143,11 +141,10 @@ func (s *Server) handleHostConn(conn *quic.Conn) {
 	if err != nil && err != io.EOF {
 		slog.Info("rtv: host control loop ended", "remote", remote, "err", err)
 	}
-	if h.NodeID != "" {
+	if authed {
+		// UnregisterHost 内部已向所有 viewer 广播 hostOffline，避免重复发送。
 		s.Hub.UnregisterHost(h.NodeID, h)
 	}
-	// 通知所有 viewer
-	h.broadcastControl(mustJSON(map[string]any{"type": "hostOffline", "node": h.NodeID}))
 }
 
 // readCtrlFrames 读取 4B LE 长度 + JSON 帧；handler 返回 false 停止。

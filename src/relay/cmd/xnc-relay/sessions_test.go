@@ -227,11 +227,60 @@ func TestSessionRouterKill(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	sr.Kill(sid, "test-kill")
+	sr.Kill("node-1", sid, "test-kill")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if _, _, err := clnt.Reader(ctx); err == nil {
 		t.Fatal("client leg should close on kill")
+	}
+}
+
+// TestSessionRouterKillByNode：nodeID 级别撤销（sid 为空）必须关闭该节点所有活跃会话。
+func TestSessionRouterKillByNode(t *testing.T) {
+	sr, sign, srv := newTestRouter(t)
+	const sid = "sess-node-kill-1"
+	atok, _ := sign.SessionDataTicket(sid, "node-kill", "rl-test", "agent", time.Hour)
+	ctok, _ := sign.SessionDataTicket(sid, "node-kill", "rl-test", "client", time.Hour)
+	agent := dialLeg(t, srv.URL+"/api/agent/session?token="+atok)
+	clnt := dialLeg(t, srv.URL+"/api/session/"+sid+"?token="+ctok)
+	_ = agent
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && len(sr.ActiveSids()) == 0 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	sr.Kill("node-kill", "", "node-disabled")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, _, err := clnt.Reader(ctx); err == nil {
+		t.Fatal("client leg should close on node-level kill")
+	}
+}
+
+// TestSessionRouterNoTicketReplayAfterClose：会话终局后同票据不得重放接入。
+func TestSessionRouterNoTicketReplayAfterClose(t *testing.T) {
+	sr, sign, srv := newTestRouter(t)
+	const sid = "sess-replay-1"
+	atok, _ := sign.SessionDataTicket(sid, "node-1", "rl-test", "agent", time.Hour)
+	ctok, _ := sign.SessionDataTicket(sid, "node-1", "rl-test", "client", time.Hour)
+
+	agent := dialLeg(t, srv.URL+"/api/agent/session?token="+atok)
+	clnt := dialLeg(t, srv.URL+"/api/session/"+sid+"?token="+ctok)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && len(sr.ActiveSids()) == 0 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	_ = clnt.Close(websocket.StatusNormalClosure, "bye")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, _, _ = agent.Reader(ctx)
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && len(sr.ActiveSids()) > 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if c := tryDial(t, srv.URL+"/api/agent/session?token="+atok); c != nil {
+		t.Fatal("replayed agent ticket must be rejected after session close")
 	}
 }
 

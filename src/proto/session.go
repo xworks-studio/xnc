@@ -52,16 +52,6 @@ type DesktopParams struct {
 	CertSHA256 string `json:"certSha256,omitempty"`
 }
 
-// Desktop capability 词汇（RTV 后由 server 中继侧强制：input 门控按
-// 会话 lease + capability；保留词汇供 RBAC 计算与 relay 门控共用）。
-const (
-	CapScreenView      = "screen.view"
-	CapInputMouse      = "input.mouse"
-	CapInputKeyboard   = "input.keyboard"
-	CapInputSecureAttn = "input.secure_attention"
-	CapShellSystem     = "shell.system"
-)
-
 // SessionOpen 经控制连接下发：agent 按 WsURL（含 token 的绝对 URL）拨号。
 type SessionOpen struct {
 	SessionID  string          `json:"sessionId"`
@@ -188,13 +178,6 @@ type ScreenBegin struct {
 type ScreenState struct {
 	State string `json:"state"` // capturing / locked / no_session
 }
-
-// Screen 会话 WS 二进制帧子头（legacy 词表，流式与快照通道均已退役）。
-const (
-	ScreenBinKey   byte = 0x01 // legacy：H.264 关键帧
-	ScreenBinDelta byte = 0x02 // legacy：H.264 增量帧
-	ScreenBinJPEG  byte = 0x03 // legacy：JPEG 单帧（快照模式）
-)
 
 // MaxSessionFrameBytes 会话 WS 单帧上限（server/agent/CLI 三处共用同一
 // 常量）。8MiB：H.264 大 I 帧实测 <1MB，JPEG 快照 <2MB，留足余量；此前

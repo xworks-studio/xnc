@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 )
 
 const (
@@ -99,4 +100,73 @@ func DecodeProof(p []byte) ([]byte, error) {
 		return nil, errors.New("ipc: proof payload size")
 	}
 	return p, nil
+}
+
+// ClientHandshake 执行 M0 双向 HMAC 发起方握手（A→B HELLO, B→A HELLO_PROOF, A→B PROOF）。
+// 超时控制由调用方在 rw 上设置 deadline。
+func ClientHandshake(rw io.ReadWriter, secret []byte, myPID uint32) (peerPID uint32, err error) {
+	if len(secret) == 0 {
+		return 0, errors.New("ipc: empty handshake secret")
+	}
+	myNonce := NewNonce()
+	if err := WriteFrame(rw, &Frame{MessageType: MsgHello, Payload: EncodeHello(myPID, myNonce)}); err != nil {
+		return 0, fmt.Errorf("ipc: send hello: %w", err)
+	}
+	resp, err := ReadFrame(rw)
+	if err != nil {
+		return 0, fmt.Errorf("ipc: read hello_proof: %w", err)
+	}
+	if resp.MessageType != MsgHelloProof || resp.Flags&FlagError != 0 {
+		return 0, fmt.Errorf("ipc: expected hello_proof, got type=0x%04x flags=0x%02x", resp.MessageType, resp.Flags)
+	}
+	peerPID, peerNonce, peerProof, err := DecodeHelloProof(resp.Payload)
+	if err != nil {
+		return 0, err
+	}
+	if !VerifyProof(secret, myNonce, peerProof) {
+		return 0, errors.New("ipc: peer failed handshake proof")
+	}
+	if err := WriteFrame(rw, &Frame{MessageType: MsgProof, Payload: EncodeProof(Proof(secret, peerNonce))}); err != nil {
+		return 0, fmt.Errorf("ipc: send proof: %w", err)
+	}
+	return peerPID, nil
+}
+
+// ServerHandshake 执行 M0 双向 HMAC 应答方握手（A→B HELLO, B→A HELLO_PROOF, A→B PROOF）。
+// 超时控制由调用方在 rw 上设置 deadline。
+func ServerHandshake(rw io.ReadWriter, secret []byte, myPID uint32) (peerPID uint32, err error) {
+	if len(secret) == 0 {
+		return 0, errors.New("ipc: empty handshake secret")
+	}
+	hello, err := ReadFrame(rw)
+	if err != nil {
+		return 0, fmt.Errorf("ipc: read hello: %w", err)
+	}
+	if hello.MessageType != MsgHello {
+		return 0, fmt.Errorf("ipc: expected hello, got type=0x%04x", hello.MessageType)
+	}
+	peerPID, peerNonce, err := DecodeHello(hello.Payload)
+	if err != nil {
+		return 0, err
+	}
+	myNonce := NewNonce()
+	hp := EncodeHelloProof(myPID, myNonce, Proof(secret, peerNonce))
+	if err := WriteFrame(rw, &Frame{MessageType: MsgHelloProof, Payload: hp}); err != nil {
+		return 0, fmt.Errorf("ipc: send hello_proof: %w", err)
+	}
+	pf, err := ReadFrame(rw)
+	if err != nil {
+		return 0, fmt.Errorf("ipc: read proof: %w", err)
+	}
+	if pf.MessageType != MsgProof {
+		return 0, fmt.Errorf("ipc: expected proof, got type=0x%04x", pf.MessageType)
+	}
+	got, err := DecodeProof(pf.Payload)
+	if err != nil {
+		return 0, err
+	}
+	if !VerifyProof(secret, myNonce, got) {
+		return 0, errors.New("ipc: client failed handshake proof")
+	}
+	return peerPID, nil
 }

@@ -465,6 +465,7 @@ func TestControlFlow(t *testing.T) {
 	h.mu.Lock()
 	h.viewers[1] = a
 	h.viewers[2] = b
+	h.storeViewersLocked()
 	h.mu.Unlock()
 
 	takeMsg := mustJSON(map[string]any{"type": "takeControl"})

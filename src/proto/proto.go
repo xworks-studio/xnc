@@ -161,15 +161,6 @@ type UpdateAudit struct {
 
 // UpdateStatus 更新阶段上报（agent → server；最终确认由新版 HELLO 上报
 // 的版本承担）。
-const (
-	UpdatePhaseDownloading = "downloading"
-	UpdatePhaseVerifying   = "verifying"
-	UpdatePhaseStaging     = "staging"
-	UpdatePhaseApplying    = "applying"
-	UpdatePhaseDone        = "done"
-	UpdatePhaseFailed      = "failed"
-)
-
 type UpdateStatus struct {
 	Version string `json:"version"`
 	Phase   string `json:"phase"`

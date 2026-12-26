@@ -44,59 +44,68 @@ type Viewer interface {
 type HostSession struct {
 	NodeID      string
 	ConnectedAt time.Time
-	hub         *Hub // RegisterHost 注入（input 门控/仲裁用）
+	hub         *Hub        // RegisterHost 注入（input 门控/仲裁用）
+	active      atomic.Bool // true 仅当本会话为 Hub 当前注册的 host（媒体热路径免锁判定）
 
 	ctrlMu sync.Mutex
 	// host 控制流（首个 bidi stream），由 legquic 持有注入
 	sendControl func(json.RawMessage) error
 	closeConn   func()
 
-	mu        sync.Mutex
-	viewers   map[uint64]Viewer
-	lastConfg json.RawMessage // 最近一次 config（新 viewer 加入时补发）
+	mu          sync.Mutex
+	viewers     map[uint64]Viewer
+	viewersList atomic.Pointer[[]Viewer] // 写时复制不可变切片（扇出热路径无锁零分配）
+	lastConfg   json.RawMessage          // 最近一次 config（新 viewer 加入时补发）
 
 	// 统计（原子）
-	rxPkgs, rxBytes   atomic.Uint64
-	txPkgs, txBytes   atomic.Uint64
-	ctrlRx, ctrlTx    atomic.Uint64
-	latEMAUs          atomic.Int64 // host→relay 腿延迟（含时钟偏差，观测用）
-	framesSeen        atomic.Uint64
-	lastCaptureUnixUs atomic.Int64
+	rxPkgs, rxBytes atomic.Uint64
+	txPkgs, txBytes atomic.Uint64
+	latEMAUs        atomic.Int64 // host→relay 腿延迟（含时钟偏差，观测用）
+	framesSeen      atomic.Uint64
+}
+
+func (h *HostSession) loadViewers() []Viewer {
+	if p := h.viewersList.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// storeViewersLocked 在持有 h.mu 时刷新写时复制快照。
+func (h *HostSession) storeViewersLocked() {
+	list := make([]Viewer, 0, len(h.viewers))
+	for _, w := range h.viewers {
+		list = append(list, w)
+	}
+	h.viewersList.Store(&list)
 }
 
 func (h *HostSession) viewerCount() int {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return len(h.viewers)
+	return len(h.loadViewers())
 }
 
 func (h *HostSession) broadcastControl(v json.RawMessage) {
-	h.mu.Lock()
-	viewers := make([]Viewer, 0, len(h.viewers))
-	for _, w := range h.viewers {
-		viewers = append(viewers, w)
-	}
-	h.mu.Unlock()
-	for _, w := range viewers {
+	for _, w := range h.loadViewers() {
 		if err := w.SendControlJSON(v); err != nil {
 			slog.Warn("viewer control send failed", "viewer", w.ID(), "err", err)
-		} else {
-			h.ctrlTx.Add(1)
 		}
 	}
 }
 
 // fanoutMedia 媒体包扇出（不修改内容；解析头部仅为延迟统计）。
 func (h *HostSession) fanoutMedia(data []byte) {
+	nBytes := uint64(len(data))
 	h.rxPkgs.Add(1)
-	h.rxBytes.Add(uint64(len(data)))
+	h.rxBytes.Add(nBytes)
+	if h.hub != nil {
+		h.hub.rxBytes.Add(nBytes)
+	}
 	if len(data) >= 32 {
 		capUs := int64(binary.LittleEndian.Uint64(data[24:32]))
 		if capUs > 0 {
-			h.lastCaptureUnixUs.Store(capUs)
 			nowUs := time.Now().UnixNano() / 1000
 			d := nowUs - capUs
-			if d > 0 && d < 60_000_000 { // >60ms 视为时钟偏差，丢弃样本
+			if d > 0 && d < 60_000_000 { // >60s 视为时钟偏差，丢弃样本
 				old := h.latEMAUs.Load()
 				if old == 0 {
 					h.latEMAUs.Store(d)
@@ -106,12 +115,7 @@ func (h *HostSession) fanoutMedia(data []byte) {
 			}
 		}
 	}
-	h.mu.Lock()
-	viewers := make([]Viewer, 0, len(h.viewers))
-	for _, w := range h.viewers {
-		viewers = append(viewers, w)
-	}
-	h.mu.Unlock()
+	viewers := h.loadViewers()
 	if len(viewers) == 0 {
 		return
 	}
@@ -119,7 +123,10 @@ func (h *HostSession) fanoutMedia(data []byte) {
 	for _, w := range viewers {
 		if err := w.SendDatagram(data); err == nil {
 			h.txPkgs.Add(1)
-			h.txBytes.Add(uint64(len(data)))
+			h.txBytes.Add(nBytes)
+			if h.hub != nil {
+				h.hub.txBytes.Add(nBytes)
+			}
 		} else {
 			slog.Debug("viewer datagram send failed", "viewer", w.ID(), "err", err)
 		}
@@ -203,6 +210,37 @@ type Hub struct {
 
 	// events 生命周期事件上行（nil = 无观测）。
 	events func(typ, node, session string)
+
+	// 单调累计收发字节（跨 host 生命周期只增不减，防差分下溢）。
+	rxBytes atomic.Uint64
+	txBytes atomic.Uint64
+}
+
+// HubStats 强类型运行统计（供 xnc-relay /metrics 与 statsReporter 消费）。
+type HubStats struct {
+	UptimeSec int
+	Hosts     int
+	Viewers   int
+	RxBytes   uint64
+	TxBytes   uint64
+}
+
+// Stats 返回强类型统计快照。
+func (g *Hub) Stats() HubStats {
+	g.mu.Lock()
+	hosts := len(g.hosts)
+	viewers := 0
+	for _, h := range g.hosts {
+		viewers += h.viewerCount()
+	}
+	g.mu.Unlock()
+	return HubStats{
+		UptimeSec: int(time.Since(g.started).Seconds()),
+		Hosts:     hosts,
+		Viewers:   viewers,
+		RxBytes:   g.rxBytes.Load(),
+		TxBytes:   g.txBytes.Load(),
+	}
 }
 
 func NewHub() *Hub {
@@ -279,26 +317,39 @@ func (g *Hub) NextViewerID() uint64 { return g.nextID.Add(1) }
 // viewer（页面收不到任何通知，config 仍在，画面永久卡死需手动刷新）。
 func (g *Hub) RegisterHost(nodeID string, h *HostSession) (replaced bool) {
 	h.hub = g
-	g.mu.Lock()
 	var migrated []Viewer
-	if old, ok := g.hosts[nodeID]; ok {
+	var old *HostSession
+	g.mu.Lock()
+	if cur, ok := g.hosts[nodeID]; ok {
 		replaced = true
+		old = cur
+		old.active.Store(false)
 		old.mu.Lock()
 		for _, w := range old.viewers {
 			migrated = append(migrated, w)
 		}
 		old.viewers = map[uint64]Viewer{}
+		old.storeViewersLocked()
 		old.mu.Unlock()
-		old.closeConn()
 	}
-	g.hosts[nodeID] = h
-	g.mu.Unlock()
 	if len(migrated) > 0 {
 		h.mu.Lock()
+		if h.viewers == nil {
+			h.viewers = map[uint64]Viewer{}
+		}
 		for _, w := range migrated {
 			h.viewers[w.ID()] = w
 		}
+		h.storeViewersLocked()
 		h.mu.Unlock()
+	}
+	h.active.Store(true)
+	g.hosts[nodeID] = h
+	g.mu.Unlock()
+	if old != nil {
+		old.closeConn() // 锁外关闭旧连接，避免阻塞全局 Hub.mu
+	}
+	if len(migrated) > 0 {
 		// 迁移 viewer 的解码状态对应旧流：合成 frameLoss 请求 IDR；
 		// 同时让新 host 感知 viewer 数（host 侧 viewer 增加会强制产帧）
 		h.notifyViewers()
@@ -318,13 +369,9 @@ func (g *Hub) UnregisterHost(nodeID string, h *HostSession) {
 		g.mu.Unlock()
 		return
 	}
+	h.active.Store(false)
 	delete(g.hosts, nodeID)
-	h.mu.Lock()
-	orphans := make([]Viewer, 0, len(h.viewers))
-	for _, w := range h.viewers {
-		orphans = append(orphans, w)
-	}
-	h.mu.Unlock()
+	orphans := h.loadViewers()
 	g.mu.Unlock()
 	// host 真正消失：通知 viewer，页面据此重发 hello 等待 host 回来
 	for _, w := range orphans {
@@ -362,6 +409,7 @@ func (g *Hub) AddViewer(nodeID string, w Viewer) {
 	}
 	h.mu.Lock()
 	h.viewers[w.ID()] = w
+	h.storeViewersLocked()
 	h.mu.Unlock()
 	// 补发缓存的 config（晚加入的 viewer 立即知道编码参数）
 	if cfg := h.cachedConfig(); cfg != nil {
@@ -379,13 +427,29 @@ func (g *Hub) AddViewer(nodeID string, w Viewer) {
 func (g *Hub) RemoveViewer(nodeID string, w Viewer) {
 	h := g.Host(nodeID)
 	if h == nil {
+		// host 已离线仍需清理仲裁租约并上报离场，防止死会话占位。
+		g.arbiter.DropSession(nodeID, w.Session())
+		g.emit("viewer.left", nodeID, w.Session())
 		return
 	}
+	sameSessionLeft := false
 	h.mu.Lock()
 	delete(h.viewers, w.ID())
+	for _, rem := range h.viewers {
+		if rem.Session() == w.Session() {
+			sameSessionLeft = true
+			break
+		}
+	}
+	h.storeViewersLocked()
 	h.mu.Unlock()
-	// 持有控制权的 viewer 离场即撤约（别让死会话占着等 TTL）
-	g.arbiter.DropSession(nodeID, w.Session())
+	if !sameSessionLeft {
+		prevHolder, _ := g.arbiter.Holder(nodeID)
+		g.arbiter.DropSession(nodeID, w.Session())
+		if prevHolder == w.Session() {
+			g.broadcastControlState(nodeID)
+		}
+	}
 	h.notifyViewers()
 	slog.Info("viewer left", "node", nodeID, "viewer", w.ID(), "total", h.viewerCount())
 	g.emit("viewer.left", nodeID, w.Session())
@@ -411,12 +475,19 @@ func (g *Hub) dropForKill(node, session string) {
 			delete(h.viewers, id)
 		}
 	}
+	if len(doomed) > 0 {
+		h.storeViewersLocked()
+	}
 	h.mu.Unlock()
 	for _, w := range doomed {
 		w.Close()
 	}
 	if len(doomed) > 0 {
+		prevHolder, _ := g.arbiter.Holder(node)
 		g.arbiter.DropSession(node, session)
+		if prevHolder == session {
+			g.broadcastControlState(node)
+		}
 		h.notifyViewers()
 	}
 }

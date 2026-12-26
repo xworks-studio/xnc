@@ -21,7 +21,10 @@ func TestCertManagerRotateChangesSHAAndNotifies(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	m := newCertManager(ctx, dir)
+	m, err := newCertManager(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	sha1 := m.SHA()
 	if sha1 == "" {
 		t.Fatal("initial SHA empty")
@@ -42,7 +45,9 @@ func TestCertManagerRotateChangesSHAAndNotifies(t *testing.T) {
 	}
 
 	// 轮转:指纹变化 + 通知通道关闭 + Changed() 换新通道。
-	m.rotate()
+	if err := m.rotate(); err != nil {
+		t.Fatal(err)
+	}
 	sha2 := m.SHA()
 	if sha2 == "" || sha2 == sha1 {
 		t.Fatalf("rotate must change SHA (before=%s after=%s)", sha1, sha2)
@@ -62,13 +67,19 @@ func TestCertManagerRotateChangesSHAAndNotifies(t *testing.T) {
 func TestCertManagerLoadsValidDiskCert(t *testing.T) {
 	dir := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
-	m1 := newCertManager(ctx, dir)
+	m1, err := newCertManager(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	want := m1.SHA()
 	cancel()
 
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	defer cancel2()
-	m2 := newCertManager(ctx2, dir)
+	m2, err := newCertManager(ctx2, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if m2.SHA() != want {
 		t.Fatalf("restart must reuse disk cert: %s != %s", m2.SHA(), want)
 	}
@@ -81,7 +92,10 @@ func TestCertManagerFreshLoadSkipsNearExpiry(t *testing.T) {
 	dir := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	m := newCertManager(ctx, dir)
+	m, err := newCertManager(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case <-m.Changed():
 		t.Fatal("fresh load path must not fire Changed (rotate-only signal)")

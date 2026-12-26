@@ -11,6 +11,7 @@
 package rtv
 
 import (
+	"context"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -60,6 +61,11 @@ func (u *acmeUser) GetPrivateKey() crypto.PrivateKey        { return u.key }
 // (certFile, keyFile)（rtv.CertFiles 的输入）。失败即返（调用方决定
 // 是否回退 dev 自签——生产应当 fail fast）。
 func StartACME(cfg ACMEConfig) (string, string, error) {
+	return StartACMEWithContext(context.Background(), cfg)
+}
+
+// StartACMEWithContext 与 StartACME 等价，但续期协程随 ctx 取消退出。
+func StartACMEWithContext(ctx context.Context, cfg ACMEConfig) (string, string, error) {
 	if cfg.Dir == "" || cfg.Domain == "" || cfg.Email == "" ||
 		cfg.AlidnsKey == "" || cfg.AlidnsSecret == "" {
 		return "", "", fmt.Errorf("rtv: acme disabled (dir/domain/email/alidns credentials required)")
@@ -75,10 +81,16 @@ func StartACME(cfg ACMEConfig) (string, string, error) {
 		return "", "", err
 	}
 	go func() {
+		t := time.NewTicker(24 * time.Hour)
+		defer t.Stop()
 		for {
-			time.Sleep(24 * time.Hour)
-			if err := ensure(); err != nil {
-				slog.Error("rtv: acme renewal check failed", "err", err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if err := ensure(); err != nil {
+					slog.Error("rtv: acme renewal check failed", "err", err)
+				}
 			}
 		}
 	}()

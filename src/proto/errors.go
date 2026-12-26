@@ -26,8 +26,6 @@ const (
 	CodeFileTooLarge            = "FILE_TOO_LARGE"
 	CodeAccessDenied            = "ACCESS_DENIED" // 目标存在但不可写/被占用（如覆盖运行中的 exe）
 	CodeAgentVersionUnsupported = "AGENT_VERSION_UNSUPPORTED"
-	// CodeRtvUnconfigured：server 无 RTV 配置（XNC_RTV_ENDPOINT）时拒绝
-	// desktop 会话（RTV 重构：503 优于开一个必死的会话；TURN 语义随栈退役）。
 	// CodeRtvUnconfigured：内嵌模式（XNC_RTV_EMBEDDED=true）下 server 无
 	// XNC_RTV_ENDPOINT 配置时拒绝 desktop 会话（RTV 重构：503 优于开一个
 	// 必死的会话；TURN 语义随栈退役）。

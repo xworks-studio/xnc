@@ -97,6 +97,7 @@ func (s *Server) serveWTLeg(addr string) error {
 		s.handleWTSession(binding, sess)
 	})
 	s.addrMu.Lock()
+	s.wtServer = wt
 	s.wtAddrInfo = udp.LocalAddr().String()
 	s.addrMu.Unlock()
 	slog.Info("rtv: webtransport leg listening", "addr", addr)

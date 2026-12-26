@@ -1,6 +1,7 @@
 package rtv
 
 import (
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -96,5 +97,53 @@ func TestServerConcurrentRelayID(t *testing.T) {
 	wg.Wait()
 	if got := srv.RelayID(); got != "rl-assigned" {
 		t.Fatalf("RelayID = %q, want rl-assigned", got)
+	}
+}
+
+func TestVerifierNodeKillRevokesAllTicketTypesAndSweeps(t *testing.T) {
+	priv, err := GenerateSigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer := NewSignerFromKey(priv)
+	v, err := NewVerifier([]string{signer.PublicKeyHex()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostTok := signer.HostTicketFor("node-kill", "rl-1")
+	viewerTok, err := signer.ViewerTicket("s-1", "node-kill", "rl-1", "u", true, true, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sdataTok, err := signer.SessionDataTicket("s-2", "node-kill", "rl-1", "agent", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Oversized token rejected immediately.
+	if _, err := v.Verify(string(make([]byte, maxTicketBytes+1))); err != ErrBadToken {
+		t.Fatalf("oversized token err = %v, want ErrBadToken", err)
+	}
+
+	v.Kill("node-kill", "")
+	for name, tok := range map[string]string{"host": hostTok, "viewer": viewerTok, "sdata": sdataTok} {
+		if _, err := v.Verify(tok); err != ErrKilled {
+			t.Fatalf("%s ticket after node kill: got %v, want ErrKilled", name, err)
+		}
+	}
+
+	// Expired tombstones are swept once threshold is reached.
+	v.mu.Lock()
+	past := time.Now().Add(-time.Minute)
+	for i := 0; i < tombSweepThreshold+10; i++ {
+		v.tomb[fmt.Sprintf("s:exp-%d", i)] = past
+	}
+	v.mu.Unlock()
+	v.Kill("node-other", "s-live")
+	v.mu.Lock()
+	remain := len(v.tomb)
+	v.mu.Unlock()
+	if remain > 10 {
+		t.Fatalf("expected expired tombstones swept, got %d entries", remain)
 	}
 }
