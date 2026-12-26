@@ -248,12 +248,12 @@ const (
 )
 
 // rotateLogFile rename 链轮转:keep-1→keep(覆盖)、…、.1→.2、path→.1。
-// 任何一步失败即中止(下次超限重试),绝不返回错误。
-func rotateLogFile(path string, keep int) {
+// 返回 path → .1 是否成功(失败时调用方应重开原文件追加而非丢日志)。
+func rotateLogFile(path string, keep int) bool {
 	for i := keep - 1; i >= 1; i-- {
 		_ = os.Rename(fmt.Sprintf("%s.%d", path, i), fmt.Sprintf("%s.%d", path, i+1))
 	}
-	_ = os.Rename(path, path+".1")
+	return os.Rename(path, path+".1") == nil
 }
 
 func (w *logFileWriter) Write(p []byte) (int, error) {
@@ -277,15 +277,18 @@ func (w *logFileWriter) Write(p []byte) (int, error) {
 	if w.f != nil {
 		// 超限先轮转再落盘:当前记录进新文件,旧内容完整归档。
 		if w.size+int64(len(p)) > w.max {
-			w.f.Close()
-			rotateLogFile(w.path, logRotateKeep)
+			_ = w.f.Close()
+			rotated := rotateLogFile(w.path, logRotateKeep)
 			if f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
 				w.f = f
-				w.size = 0
+				if rotated {
+					w.size = 0
+				} else if st, serr := f.Stat(); serr == nil {
+					w.size = st.Size()
+				}
 			} else {
-				// 重开失败:置 failed 走 stderr 降级(与打开失败同语义)。
+				// 重开失败:置 nil 并走 stderr 降级,下次写可再尝试打开。
 				w.f = nil
-				w.failed = true
 				return len(p), nil
 			}
 		}

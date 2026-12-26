@@ -4,11 +4,12 @@
 package main
 
 import (
-	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"os"
+	"sync"
+	"time"
 
 	"xnc/proto/ipc"
 )
@@ -38,7 +39,7 @@ func (o *serverOpts) logger() *slog.Logger {
 
 // serveConn 对一条已 accept 的连接做握手 + 模式分派。
 func serveConn(conn net.Conn, o *serverOpts) error {
-	if err := serverHandshake(conn, o.secret); err != nil {
+	if _, err := ipc.ServerHandshake(conn, o.secret, uint32(os.Getpid())); err != nil {
 		_ = conn.Close()
 		return fmt.Errorf("shellhost: handshake: %w", err)
 	}
@@ -52,47 +53,18 @@ func serveConn(conn net.Conn, o *serverOpts) error {
 	return fmt.Errorf("shellhost: unknown mode %q", o.mode)
 }
 
-// serverHandshake 是 M0 三步握手的应答方半边:读 HELLO → 回
-// HELLO_PROOF(pid+nonce+HMAC(secret, client nonce)) → 读 PROOF 校验。
-func serverHandshake(conn net.Conn, secret []byte) error {
-	f, err := ipc.ReadFrame(conn)
-	if err != nil {
-		return fmt.Errorf("read hello: %w", err)
-	}
-	if f.MessageType != ipc.MsgHello {
-		return fmt.Errorf("got message type %#x, want HELLO", f.MessageType)
-	}
-	_, clientNonce, err := ipc.DecodeHello(f.Payload)
-	if err != nil {
-		return fmt.Errorf("decode hello: %w", err)
-	}
-	myNonce := ipc.NewNonce()
-	if err := ipc.WriteFrame(conn, &ipc.Frame{
-		MessageType: ipc.MsgHelloProof,
-		Payload: ipc.EncodeHelloProof(uint32(os.Getpid()), myNonce,
-			ipc.Proof(secret, clientNonce)),
-	}); err != nil {
-		return fmt.Errorf("send hello_proof: %w", err)
-	}
-	f, err = ipc.ReadFrame(conn)
-	if err != nil {
-		return fmt.Errorf("read proof: %w", err)
-	}
-	if f.MessageType != ipc.MsgProof {
-		return fmt.Errorf("got message type %#x, want PROOF", f.MessageType)
-	}
-	proof, err := ipc.DecodeProof(f.Payload)
-	if err != nil {
-		return fmt.Errorf("decode proof: %w", err)
-	}
-	if !ipc.VerifyProof(secret, myNonce, proof) {
-		return errors.New("client proof rejected")
-	}
-	return nil
+// lockedFrameWriter 串行化 SetWriteDeadline + WriteFrame,避免 stdout/stderr
+// 双泵与终态帧并发写损坏帧边界或竞争写超时。
+type lockedFrameWriter struct {
+	mu   sync.Mutex
+	conn net.Conn
 }
 
-// writeFrame 发一帧(写时限由调用方经 SetWriteDeadline 控制)。
-func writeFrame(conn net.Conn, f *ipc.Frame) error {
-	_, err := conn.Write(f.Encode())
-	return err
+func (w *lockedFrameWriter) Write(f *ipc.Frame, timeout time.Duration) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if timeout > 0 {
+		_ = w.conn.SetWriteDeadline(time.Now().Add(timeout))
+	}
+	return ipc.WriteFrame(w.conn, f)
 }

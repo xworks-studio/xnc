@@ -6,6 +6,7 @@ package main
 
 import (
 	"net"
+	"sync/atomic"
 	"time"
 
 	"xnc/proto/ipc"
@@ -19,27 +20,49 @@ const (
 // runOneshot 在一条已握手的连接上执行单命令直至终态。
 func runOneshot(conn net.Conn, o *serverOpts) error {
 	defer conn.Close()
+	fw := &lockedFrameWriter{conn: conn}
 
 	// SHELL_BEGIN 先于任何输出帧(协议契约,镜像 interactive;T5 修:
 	// 此前 oneshot 不发 BEGIN,等 BEGIN 的 agent/shellpipe.Dial 会把
 	// 快命令的 EXIT 误判为「shell exited before begin」)。
-	_ = writeFrame(conn, &ipc.Frame{MessageType: msgShellBegin, Payload: encodeBegin(0, 0, o.profile)})
+	_ = fw.Write(&ipc.Frame{MessageType: msgShellBegin, Payload: encodeBegin(0, 0, o.profile)}, dataWriteTimeout)
 
 	cmd, err := buildOneshotCommand(o.profile, o.exe, o.command, o.env)
 	if err != nil {
-		_ = writeFrame(conn, &ipc.Frame{MessageType: msgShellState, Payload: encodeState(stateProfileMissing)})
+		_ = fw.Write(&ipc.Frame{MessageType: msgShellState, Payload: encodeState(stateProfileMissing)}, dataWriteTimeout)
 		return err
 	}
 	if o.cwd != "" {
 		cmd.Dir = o.cwd
 	}
-	stdout, _ := cmd.StdoutPipe()
-	stderr, _ := cmd.StderrPipe()
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		o.logger().Warn("shellhost oneshot stdout pipe failed", "err", err)
+		_ = fw.Write(&ipc.Frame{MessageType: msgShellState, Payload: encodeState(stateSpawnFailed)}, dataWriteTimeout)
+		_ = fw.Write(&ipc.Frame{MessageType: msgShellExit, Payload: encodeExit(1)}, dataWriteTimeout)
+		return nil
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		_ = stdout.Close()
+		o.logger().Warn("shellhost oneshot stderr pipe failed", "err", err)
+		_ = fw.Write(&ipc.Frame{MessageType: msgShellState, Payload: encodeState(stateSpawnFailed)}, dataWriteTimeout)
+		_ = fw.Write(&ipc.Frame{MessageType: msgShellExit, Payload: encodeExit(1)}, dataWriteTimeout)
+		return nil
+	}
 	if err := cmd.Start(); err != nil {
 		o.logger().Warn("shellhost oneshot start failed", "err", err)
-		_ = writeFrame(conn, &ipc.Frame{MessageType: msgShellState, Payload: encodeState(stateSpawnFailed)})
-		_ = writeFrame(conn, &ipc.Frame{MessageType: msgShellExit, Payload: encodeExit(1)})
+		_ = fw.Write(&ipc.Frame{MessageType: msgShellState, Payload: encodeState(stateSpawnFailed)}, dataWriteTimeout)
+		_ = fw.Write(&ipc.Frame{MessageType: msgShellExit, Payload: encodeExit(1)}, dataWriteTimeout)
 		return nil
+	}
+
+	var exited atomic.Bool
+	killOnce := func(pid int) {
+		if exited.Load() {
+			return
+		}
+		killTree(pid)
 	}
 
 	// kill 请求 / 连接断开 → 杀树。读侧 goroutine 只消费 SHELL_KILL,
@@ -50,11 +73,11 @@ func runOneshot(conn net.Conn, o *serverOpts) error {
 		for {
 			f, err := ipc.ReadFrame(conn)
 			if err != nil {
-				killTree(cmd.Process.Pid)
+				killOnce(cmd.Process.Pid)
 				return
 			}
 			if f.MessageType == msgShellKill {
-				killTree(cmd.Process.Pid)
+				killOnce(cmd.Process.Pid)
 				return
 			}
 		}
@@ -65,7 +88,7 @@ func runOneshot(conn net.Conn, o *serverOpts) error {
 	if o.timeout <= 0 {
 		deadline = oneshotDefaultTimeout
 	}
-	timer := time.AfterFunc(deadline, func() { killTree(cmd.Process.Pid) })
+	timer := time.AfterFunc(deadline, func() { killOnce(cmd.Process.Pid) })
 	defer timer.Stop()
 
 	// 输出泵:StdoutPipe 语义要求先排空再 Wait(否则末段截断)。
@@ -77,11 +100,10 @@ func runOneshot(conn net.Conn, o *serverOpts) error {
 			for {
 				n, err := r.Read(buf)
 				if n > 0 {
-					_ = conn.SetWriteDeadline(time.Now().Add(dataWriteTimeout))
-					if we := writeFrame(conn, &ipc.Frame{
+					if we := fw.Write(&ipc.Frame{
 						MessageType: msgShellData, Payload: encodeData(stream, buf[:n]),
-					}); we != nil {
-						killTree(cmd.Process.Pid)
+					}, dataWriteTimeout); we != nil {
+						killOnce(cmd.Process.Pid)
 						return
 					}
 				}
@@ -95,18 +117,20 @@ func runOneshot(conn net.Conn, o *serverOpts) error {
 	pump(stderr, streamStderr)
 
 	// StdoutPipe 语义:先排空 pump 再 Wait(否则末段输出截断)。
+	// Wait 完成前置位 exited,避免正常退出后读/定时器对复用 PID 调用 taskkill。
 	waitCh := make(chan error, 1)
 	go func() {
 		<-pumpDone
 		<-pumpDone
-		waitCh <- cmd.Wait()
+		err := cmd.Wait()
+		exited.Store(true)
+		waitCh <- err
 	}()
 	<-waitCh
 	exitCode := uint32(1)
 	if cmd.ProcessState != nil {
 		exitCode = uint32(cmd.ProcessState.ExitCode())
 	}
-	_ = conn.SetWriteDeadline(time.Now().Add(dataWriteTimeout))
-	_ = writeFrame(conn, &ipc.Frame{MessageType: msgShellExit, Payload: encodeExit(exitCode)})
+	_ = fw.Write(&ipc.Frame{MessageType: msgShellExit, Payload: encodeExit(exitCode)}, dataWriteTimeout)
 	return nil
 }

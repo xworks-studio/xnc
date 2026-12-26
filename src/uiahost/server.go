@@ -52,7 +52,7 @@ func servePipe(pipeName string, secret []byte, b backend, backendErr error) erro
 func serveConn(conn net.Conn, secret []byte, b backend, backendErr error) error {
 	// 线程锁由 run() 持有(COM STA 亲和;测试走 fake 后端无需锁)。
 
-	if err := serverHandshake(conn, secret); err != nil {
+	if _, err := ipc.ServerHandshake(conn, secret, uint32(os.Getpid())); err != nil {
 		return fmt.Errorf("handshake: %w", err)
 	}
 	slog.Info("uiahost: handshake ok")
@@ -106,28 +106,22 @@ func dispatchFrame(conn net.Conn, eng *engine, f *ipc.Frame) (bool, error) {
 		return true, nil
 	case msgCuRequest:
 		resp := eng.handle(json.RawMessage(f.Payload))
-		var payload json.RawMessage
-		if resp != nil {
-			// 帧上限防线:超限 CU_TREE(如海量窗口 × 重树)会把
-			// ipc.WriteFrame 打进 panic(Frame.Encode 对 >9MiB 直接
-			// panic)——审查 P1。降级为稳定错误而非崩进程。
-			if b, merr := json.Marshal(resp); merr == nil && len(b) > cuFrameMaxBytes {
-				f := errFrameRaw(proto.CuCodeBadRequest,
-					"snapshot exceeds frame budget; lower budget / narrow pid scope")
-				resp = &f
-			}
-		}
 		if resp == nil {
 			// 引擎连错误帧都造不出(payload 异常);诚实断连。
-			payload = mustJSONRaw(errFrameRaw(proto.CuCodeInternal, "engine nil response"))
+			payload := mustJSONRaw(errFrameRaw(proto.CuCodeInternal, "engine nil response"))
 			if err := writeResponse(conn, f.RequestID, payload); err != nil {
 				return true, err
 			}
 			return true, errors.New("engine produced no response")
 		}
+		// 单次 Marshal 并校验帧上限:超限 CU_TREE(如海量窗口 × 重树)会把
+		// ipc.WriteFrame 打进 panic(Frame.Encode 对 >9MiB 直接 panic)。
 		payload, err := json.Marshal(resp)
 		if err != nil {
 			payload = mustJSONRaw(errFrameRaw(proto.CuCodeInternal, err.Error()))
+		} else if len(payload) > cuFrameMaxBytes {
+			payload = mustJSONRaw(errFrameRaw(proto.CuCodeBadRequest,
+				"snapshot exceeds frame budget; lower budget / narrow pid scope"))
 		}
 		if err := writeResponse(conn, f.RequestID, payload); err != nil {
 			return true, fmt.Errorf("write: %w", err)
@@ -144,46 +138,6 @@ func writeResponse(conn net.Conn, reqID uint32, payload json.RawMessage) error {
 	return ipc.WriteFrame(conn, &ipc.Frame{
 		MessageType: msgCuResponse, RequestID: reqID, Payload: payload,
 	})
-}
-
-// serverHandshake M0 服务端半边(镜像 xnc-shell serverHandshake):
-// 读 HELLO → HELLO_PROOF(pid+nonce+HMAC(我方 nonce 的客户端证明))
-// → 读 PROOF 验我方 nonce。任一步失败即断连(secret 不外泄)。
-func serverHandshake(conn net.Conn, secret []byte) error {
-	f, err := ipc.ReadFrame(conn)
-	if err != nil {
-		return fmt.Errorf("read hello: %w", err)
-	}
-	if f.MessageType != ipc.MsgHello {
-		return fmt.Errorf("got message type %#x, want HELLO", f.MessageType)
-	}
-	_, clientNonce, err := ipc.DecodeHello(f.Payload)
-	if err != nil {
-		return fmt.Errorf("decode hello: %w", err)
-	}
-	myNonce := ipc.NewNonce()
-	if err := ipc.WriteFrame(conn, &ipc.Frame{
-		MessageType: ipc.MsgHelloProof,
-		Payload: ipc.EncodeHelloProof(uint32(os.Getpid()), myNonce,
-			ipc.Proof(secret, clientNonce)),
-	}); err != nil {
-		return fmt.Errorf("write hello_proof: %w", err)
-	}
-	pf, err := ipc.ReadFrame(conn)
-	if err != nil {
-		return fmt.Errorf("read proof: %w", err)
-	}
-	if pf.MessageType != ipc.MsgProof {
-		return fmt.Errorf("got message type %#x, want PROOF", pf.MessageType)
-	}
-	proof, err := ipc.DecodeProof(pf.Payload)
-	if err != nil {
-		return fmt.Errorf("decode proof: %w", err)
-	}
-	if !ipc.VerifyProof(secret, myNonce, proof) {
-		return errors.New("client proof rejected")
-	}
-	return nil
 }
 
 func errFrameRaw(code, detail string) proto.CuFrame {
