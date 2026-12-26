@@ -80,7 +80,9 @@ func (t *Tunnel) Handle(ctx context.Context, ws *websocket.Conn, sessionID strin
 			we := ws.Write(wctx, websocket.MessageBinary, buf[:n])
 			cancel()
 			if we != nil {
-				<-wsDone // 对端已断：等读侧 goroutine 随之退出
+				// 先关闭 conn 解除读侧 goroutine 在 conn.Write 上的潜在阻塞，防死锁。
+				_ = conn.Close()
+				<-wsDone
 				return
 			}
 		}

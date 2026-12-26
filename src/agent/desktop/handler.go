@@ -118,31 +118,41 @@ func (h *Handler) SessionStart(ctx context.Context, sessionID string, params jso
 		wts = windows.WTSGetActiveConsoleSessionId()
 	}
 
-	// 虚拟显示器：先于 StartCapture 触发（host spawn 后枚举显示器时虚拟屏
-	// 须已在位；触发条件 = 盒盖/无物理输出/调试旋钮，见 display 包）。
-	if h.display != nil {
-		h.display.SessionStarted()
-	}
-
 	h.mu.Lock()
 	if h.sessions[sessionID] {
 		h.mu.Unlock()
 		return // 引擎重复分发（不应发生），幂等忽略
 	}
+	// 先占位防止并发 release() 误判 len(h.sessions)==0 并停掉正在启动的采集。
+	h.sessions[sessionID] = true
+	h.mu.Unlock()
+
+	if h.display != nil {
+		h.display.SessionStarted()
+	}
+	rollback := func() {
+		h.mu.Lock()
+		delete(h.sessions, sessionID)
+		h.mu.Unlock()
+		if h.display != nil {
+			h.display.SessionEnded()
+		}
+	}
+
+	h.mu.Lock()
 	c, err := h.ensureClientLocked()
 	h.mu.Unlock()
 	if err != nil {
+		rollback()
 		h.log().Warn("desktop: core unavailable", "session", sessionID, "err", err)
 		return
 	}
 	pid, gen, err := c.StartCapture(wts, cfg)
 	if err != nil {
+		rollback()
 		h.log().Warn("desktop: start_capture failed", "session", sessionID, "err", err)
 		return
 	}
-	h.mu.Lock()
-	h.sessions[sessionID] = true
-	h.mu.Unlock()
 	h.log().Info("desktop host started",
 		"session", sessionID, "host_pid", pid, "gen", gen, "wts", wts) // 无 token/凭据
 
@@ -174,6 +184,18 @@ func (h *Handler) release(sessionID string) {
 		h.display.SessionEnded()
 	}
 	h.log().Info("desktop host stopped (last session closed)")
+}
+
+// Close 关闭持有的 xnc-core 控制管道连接（重连或退出时防止管道与线程泄漏）。
+func (h *Handler) Close() error {
+	h.mu.Lock()
+	c := h.client
+	h.client = nil
+	h.mu.Unlock()
+	if c != nil {
+		return c.Close()
+	}
+	return nil
 }
 
 func (h *Handler) log() *slog.Logger {

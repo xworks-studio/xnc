@@ -104,9 +104,10 @@ type Updater struct {
 	PendingWindow time.Duration
 	HealthWindow  time.Duration
 
-	// Report audit（UPDATE_AUDIT）发送闭包（OnReady 注入）；nil 或发送
-	// 失败时落 update-audit.json，agent 下次连接补报。
-	Report func(m proto.Message) error
+	// Report audit（UPDATE_AUDIT）发送闭包（OnReady 经 SetReport 注入）；
+	// 并发安全经 reportMu 保护，nil 或发送失败时落 update-audit.json。
+	reportMu sync.Mutex
+	Report   func(m proto.Message) error
 
 	now func() time.Time // 时钟缝（退避/过期测试注入）
 
@@ -407,13 +408,27 @@ func (u *Updater) Rollback(p *PendingUpdate, reason string) error {
 	return u.execInstaller(src)
 }
 
+// SetReport 线程安全地更新 UPDATE_AUDIT 发送闭包（重连 OnReady 与后台协程并发）。
+func (u *Updater) SetReport(fn func(m proto.Message) error) {
+	u.reportMu.Lock()
+	u.Report = fn
+	u.reportMu.Unlock()
+}
+
+func (u *Updater) getReport() func(m proto.Message) error {
+	u.reportMu.Lock()
+	fn := u.Report
+	u.reportMu.Unlock()
+	return fn
+}
+
 // audit 发送 UPDATE_AUDIT；不在线（Report nil/失败）则写延迟标记。
 func (u *Updater) audit(a *proto.UpdateAudit) {
 	m, err := proto.NewMsg(proto.TypeUpdateAudit, a)
 	if err != nil {
 		return
 	}
-	if u.Report != nil && u.Report(m) == nil {
+	if fn := u.getReport(); fn != nil && fn(m) == nil {
 		return
 	}
 	b, _ := json.Marshal(a)
@@ -557,7 +572,16 @@ func (u *Updater) download(ctx context.Context, m *SetupManifest) (string, error
 	if err != nil {
 		return "", err
 	}
-	hc := &http.Client{Timeout: 10 * time.Minute}
+	hc := &http.Client{
+		Timeout: 10 * time.Minute,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			_, err := u.resolveURL(req.URL.String())
+			return err
+		},
+	}
 	resp, err := hc.Do(req)
 	if err != nil {
 		return "", err
@@ -592,7 +616,7 @@ func (u *Updater) resolveURL(raw string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !strings.EqualFold(got.Host, srv.Host) {
+	if !strings.EqualFold(got.Scheme, srv.Scheme) || !strings.EqualFold(got.Host, srv.Host) {
 		return "", fmt.Errorf("download url %q is not same-origin with server %q", raw, u.ServerURL)
 	}
 	return raw, nil
@@ -685,15 +709,16 @@ func (u *Updater) stashRollbackSource() error {
 		}
 		return fmt.Errorf("no top-level installer for %s to stash", u.Version)
 	}
-	b, err := os.ReadFile(src)
+	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
+	defer in.Close()
 	dir := filepath.Join(u.StateDir, cacheName, rollbackName)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	return writeAtomic(filepath.Join(dir, filepath.Base(src)), b)
+	return writeAtomicFromReader(filepath.Join(dir, filepath.Base(src)), in)
 }
 
 // clearRollbackStash 自检成功后清除 stash（下次更新重新入栈）。
@@ -715,12 +740,14 @@ func CopyToCache(stateDir, src string) error {
 	}
 	dst := filepath.Join(cache, filepath.Base(src))
 	if same, _ := samePath(src, dst); !same {
-		b, err := os.ReadFile(src)
+		in, err := os.Open(src)
 		if err != nil {
 			return err
 		}
-		if err := writeAtomic(dst, b); err != nil {
-			return err
+		werr := writeAtomicFromReader(dst, in)
+		_ = in.Close()
+		if werr != nil {
+			return werr
 		}
 	}
 	entries, err := os.ReadDir(cache)

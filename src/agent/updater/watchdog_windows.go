@@ -47,7 +47,7 @@ func (u *Updater) registerWatchdog(runAt time.Time) error {
 		`$a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%s"'; `+
 			`$t = New-ScheduledTaskTrigger -Once -At ([datetime]'%s'); `+
 			`Register-ScheduledTask -TaskName '%s' -Action $a -Trigger $t -User 'SYSTEM' -RunLevel Highest -Force | Out-Null`,
-		script, runAt.Local().Add(time.Second).Format("2006-01-02T15:04:05"), WatchdogTask)
+		escapePSSingleQuoted(script), runAt.Local().Add(time.Second).Format("2006-01-02T15:04:05"), WatchdogTask)
 	out, err := exec.Command("powershell.exe", "-NoProfile", "-Command", ps).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("register watchdog task: %w: %s", err, strings.TrimSpace(string(out)))
@@ -107,7 +107,8 @@ func writeWatchdogScript(stateDir, installDir string) error {
 	// 通用后缀定位（与 Go 侧 findInstaller 同语义）：匹配任意前缀的
 	// *<version>.exe——对频道后缀与任何命名前缀都成立，不枚举具体名。
 	b.WriteString("foreach ($dir in @($cache, (Join-Path $cache 'rollback'))) {\r\n")
-	b.WriteString("    $hit = Get-ChildItem -LiteralPath $dir -Filter ('*' + $from + '.exe') -ErrorAction SilentlyContinue | Select-Object -First 1\r\n")
+	// 加前置 '-' 匹配（如 *-1.0.0.exe），避免误命中 11.0.0.exe。
+	b.WriteString("    $hit = Get-ChildItem -LiteralPath $dir -Filter ('*-' + $from + '.exe') -ErrorAction SilentlyContinue | Select-Object -First 1\r\n")
 	b.WriteString("    if ($hit) { $exe = $hit.FullName; break }\r\n")
 	b.WriteString("}\r\n")
 	b.WriteString("if (-not $exe) { Log \"watchdog: rollback source missing for $from; keeping pending for backstop retry\"; exit 1 }\r\n")

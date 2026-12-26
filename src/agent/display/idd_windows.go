@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -293,6 +294,7 @@ func forceLidFromRegistry() string {
 // winBackend 持有设备持有进程的 stdin 管道写端（单设备：Manager 在
 // 互斥锁内串行调用，无并发访问）。
 type winBackend struct {
+	mu         sync.Mutex
 	stdinWrite windows.Handle
 }
 
@@ -307,14 +309,19 @@ func (b *winBackend) startDevice() (uintptr, error) {
 	if err != nil {
 		return 0, err
 	}
+	b.mu.Lock()
 	b.stdinWrite = stdinW
+	b.mu.Unlock()
 	return uintptr(proc), nil
 }
 
 func (b *winBackend) stopDevice(h uintptr) {
-	if b.stdinWrite != 0 {
-		stopHolder(windows.Handle(h), b.stdinWrite)
-		b.stdinWrite = 0
+	b.mu.Lock()
+	w := b.stdinWrite
+	b.stdinWrite = 0
+	b.mu.Unlock()
+	if w != 0 {
+		stopHolder(windows.Handle(h), w)
 	}
 }
 
@@ -355,13 +362,15 @@ func (b *winBackend) unplugMonitor(h uintptr) error {
 // holderCommand 经 stdin 管道向持有者进程发一行命令（持有者在会话 1
 // 执行对应 IOCTL，见 src/cli/cmd_idd_hold.go）。
 func (b *winBackend) holderCommand(cmd string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if b.stdinWrite == 0 {
 		return fmt.Errorf("display: idd holder not running")
 	}
 	return windows.WriteFile(b.stdinWrite, []byte(cmd), nil, nil)
 }
 
-func (winBackend) physicalOutputActive() bool {
+func (*winBackend) physicalOutputActive() bool {
 	// 本进程（session 0）GDI 枚举恒空——真实物理输出状态经控制台会话
 	// 探针获取（probe_windows.go；盒盖不产生事件的机器靠它兜底"无物理
 	// 输出"触发）。探针不可用按"有物理输出"保守处理（不触发建屏）。
@@ -375,7 +384,7 @@ func (winBackend) physicalOutputActive() bool {
 	return p
 }
 
-func (winBackend) virtualDisplayActive() bool {
+func (*winBackend) virtualDisplayActive() bool {
 	plugged, active, err := ioctlGetMonitorStatus()
 	if err != nil {
 		// 设备未创建或驱动为旧版（无 GET_STATUS）：回落 GDI（仅交互
@@ -386,13 +395,13 @@ func (winBackend) virtualDisplayActive() bool {
 	return plugged && active
 }
 
-func (winBackend) lidClosed() (bool, bool) { return lidClosedState() }
+func (*winBackend) lidClosed() (bool, bool) { return lidClosedState() }
 
-func (winBackend) forceLid() string { return forceLidFromRegistry() }
+func (*winBackend) forceLid() string { return forceLidFromRegistry() }
 
 // featureEnabled IDD 功能总开关：XNC_IDD_ENABLED ∈ {1,true,yes} 才开，
 // 其余（含键不存在/拼写噪声）一律 false——缺省停用语义。
-func (winBackend) featureEnabled() bool {
+func (*winBackend) featureEnabled() bool {
 	k, err := registry.OpenKey(registry.LOCAL_MACHINE, envRegKey, registry.QUERY_VALUE)
 	if err != nil {
 		return false

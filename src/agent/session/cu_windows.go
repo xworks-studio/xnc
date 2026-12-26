@@ -193,38 +193,9 @@ func dialUIAPipe(pipeName string, secret []byte) (net.Conn, error) {
 		return nil, fmt.Errorf("dial %s: %w", pipeName, err)
 	}
 	_ = conn.SetDeadline(time.Now().Add(cuPipeDialTimeout))
-	myNonce := ipc.NewNonce()
-	if err := ipc.WriteFrame(conn, &ipc.Frame{
-		MessageType: ipc.MsgHello,
-		Payload:     ipc.EncodeHello(uint32(os.Getpid()), myNonce),
-	}); err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("send hello: %w", err)
-	}
-	f, err := ipc.ReadFrame(conn)
-	if err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("read hello_proof: %w", err)
-	}
-	if f.MessageType != ipc.MsgHelloProof {
-		conn.Close()
-		return nil, fmt.Errorf("handshake: got %#x, want HELLO_PROOF", f.MessageType)
-	}
-	_, serverNonce, proof, err := ipc.DecodeHelloProof(f.Payload)
-	if err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("decode hello_proof: %w", err)
-	}
-	if !ipc.VerifyProof(secret, myNonce, proof) {
-		conn.Close()
-		return nil, errors.New("uia proof rejected")
-	}
-	if err := ipc.WriteFrame(conn, &ipc.Frame{
-		MessageType: ipc.MsgProof,
-		Payload:     ipc.EncodeProof(ipc.Proof(secret, serverNonce)),
-	}); err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("send proof: %w", err)
+	if _, err := ipc.ClientHandshake(conn, secret, uint32(os.Getpid())); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("uia handshake: %w", err)
 	}
 	_ = conn.SetDeadline(time.Time{})
 	return conn, nil

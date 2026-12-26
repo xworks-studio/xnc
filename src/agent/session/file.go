@@ -82,18 +82,23 @@ func fileAccessErrCode(err error) string {
 // mismatch 路径）；hash/size 校验失败删半成品回 FILE_ERROR（HASH_MISMATCH），
 // 通过则 rename 为目标路径并回 FILE_RESULT ok=true。
 func (f *File) handleUpload(ctx context.Context, ws *websocket.Conn, sessionID string, p proto.FileParams) {
-	if err := os.MkdirAll(filepath.Dir(p.Path), 0o755); err != nil {
+	if p.Size < 0 || p.Size > fileMaxBytes {
+		f.fileError(ctx, ws, proto.CodeFileTooLarge, "invalid upload size")
+		return
+	}
+	dir := filepath.Dir(p.Path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		f.logger().Warn("file upload mkdir failed", "session", sessionID, "err", err)
 		f.fileError(ctx, ws, fileAccessErrCode(err), err.Error())
 		return
 	}
-	tmp := p.Path + ".xnc-part"
-	fp, err := os.Create(tmp)
+	fp, err := os.CreateTemp(dir, ".xnc-up-*.part")
 	if err != nil {
 		f.logger().Warn("file upload create failed", "session", sessionID, "err", err)
 		f.fileError(ctx, ws, fileAccessErrCode(err), err.Error())
 		return
 	}
+	tmp := fp.Name()
 	defer func() { // 兜底清理：任何退出路径临时文件不得残留（成功 rename 后已不存在）
 		_ = fp.Close()
 		if _, err := os.Stat(tmp); err == nil {
