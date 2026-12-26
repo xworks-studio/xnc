@@ -26,43 +26,12 @@ func newLoginCmd() *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, _ := LoadConfig()
-			server := resolveServer(cmd, cfg)
-
-			var token string
-			var user userDTO
-
-			if term.IsTerminal(int(os.Stdin.Fd())) {
-				// 交互模式：缺省提示 + 掩码密码 + 401 重试。
-				deps := loginDeps{
-					promptEmail: func() string {
-						return promptLine("Email", cfg.RememberedEmail)
-					},
-					promptPassword: promptPassword,
-					doLogin:        doLogin,
-				}
-				s, t, u, err := runLoginFlow(deps, server, email)
-				if err != nil {
-					return loginFlowError(cmd, err)
-				}
-				server, token, user = s, t, u
-			} else {
-				// 非交互（Agent/脚本）：严格 flag + stdin 一行密码。
-				if email == "" {
-					return failUsage(cmd, "--email required in non-interactive mode")
-				}
-				password, _ := readLine(os.Stdin)
-				if password == "" {
-					return failUsage(cmd, "password expected on stdin")
-				}
-				t, u, apiErr := doLogin(server, email, password)
-				if apiErr != nil {
-					return failAPI(cmd, apiErr)
-				}
-				token, user = t, u
-			}
-
-			if err := SaveConfig(Config{Server: server, Token: token, RememberedEmail: user.Email, Channel: savedChannel()}); err != nil {
-				return failAPI(cmd, proto.Err(0, proto.CodeInternal, "save config: "+err.Error()))
+			server, token, user, err := authenticateUser(cmd, cfg, resolveServer(cmd, cfg), email, func() string {
+				pw, _ := readLine(os.Stdin)
+				return pw
+			})
+			if err != nil {
+				return err
 			}
 			if jsonOut(cmd) {
 				PrintJSON(true, map[string]any{"user": user, "server": server,
@@ -79,6 +48,41 @@ func newLoginCmd() *cobra.Command {
 	cmd.Flags().StringVar(&email, "email", "", "account email")
 	addJSONFlag(cmd)
 	return cmd
+}
+
+// authenticateUser 共享登录流程（供 `xnc login` 与 `xnc register` 内联登录复用）。
+func authenticateUser(cmd *cobra.Command, cfg Config, server, email string, readPipeLine func() string) (string, string, userDTO, error) {
+	var token string
+	var user userDTO
+	if term.IsTerminal(int(os.Stdin.Fd())) {
+		deps := loginDeps{
+			promptEmail:    func() string { return promptLine("Email", cfg.RememberedEmail) },
+			promptPassword: promptPassword,
+			doLogin:        doLogin,
+		}
+		s, t, u, err := runLoginFlow(deps, server, email)
+		if err != nil {
+			return "", "", userDTO{}, loginFlowError(cmd, err)
+		}
+		server, token, user = s, t, u
+	} else {
+		if email == "" {
+			return "", "", userDTO{}, failUsage(cmd, "--email required in non-interactive mode")
+		}
+		password := readPipeLine()
+		if password == "" {
+			return "", "", userDTO{}, failUsage(cmd, "password expected on stdin")
+		}
+		t, u, apiErr := doLogin(server, email, password)
+		if apiErr != nil {
+			return "", "", userDTO{}, failAPI(cmd, apiErr)
+		}
+		token, user = t, u
+	}
+	if err := SaveConfig(Config{Server: server, Token: token, RememberedEmail: user.Email, Channel: savedChannel()}); err != nil {
+		return "", "", userDTO{}, failAPI(cmd, proto.Err(0, proto.CodeInternal, "save config: "+err.Error()))
+	}
+	return server, token, user, nil
 }
 
 // doLogin 执行一次登录请求。

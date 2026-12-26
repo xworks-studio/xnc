@@ -15,7 +15,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"strings"
 
@@ -202,26 +201,13 @@ func checkExecTimeout(cmd *cobra.Command, timeout int) error {
 // 非 nil 时同步回调增量输出。
 func execOnNode(ctx context.Context, cl *Client, ref nodeRef, body map[string]any,
 	onStdout, onStderr func([]byte)) (execOutcome, *proto.APIError) {
-	var created struct {
-		SessionID    string `json:"sessionId"`
-		Token        string `json:"token"`
-		WebsocketURL string `json:"websocketUrl"`
-	}
-	if e := cl.Do("POST", "/api/nodes/"+url.PathEscape(ref.ID)+"/exec", body, &created); e != nil {
-		return execOutcome{}, e
-	}
-
-	ws, err := dialSession(cl.Base, created.WebsocketURL)
-	if err != nil {
-		return execOutcome{}, proto.Err(0, "NETWORK", err.Error())
+	ws, apiErr := cl.OpenSession(ref.ID, "exec", body)
+	if apiErr != nil {
+		return execOutcome{}, apiErr
 	}
 	defer ws.CloseNow()
 
-	label := ref.Name
-	if label == "" {
-		label = ref.ID
-	}
-	out := execOutcome{node: label}
+	out := execOutcome{node: ref.Label()}
 	for {
 		kind, data, err := readWS(ctx, ws)
 		if err != nil {

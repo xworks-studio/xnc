@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -82,19 +81,10 @@ func runShell(cmd *cobra.Command, args []string, flagCols, flagRows int, system 
 		manualSize = true
 	}
 
-	var created struct {
-		SessionID    string `json:"sessionId"`
-		Token        string `json:"token"`
-		WebsocketURL string `json:"websocketUrl"`
-	}
-	if e := cl.Do("POST", "/api/nodes/"+url.PathEscape(ref.ID)+"/shell",
-		map[string]any{"cols": cols, "rows": rows, "system": system}, &created); e != nil {
-		return failAPI(cmd, e)
-	}
-
-	ws, err := dialSession(cl.Base, created.WebsocketURL)
-	if err != nil {
-		return failAPI(cmd, proto.Err(0, "NETWORK", err.Error()))
+	ws, apiErr := cl.OpenSession(ref.ID, "shell",
+		map[string]any{"cols": cols, "rows": rows, "system": system})
+	if apiErr != nil {
+		return failAPI(cmd, apiErr)
 	}
 	defer ws.CloseNow()
 
@@ -104,10 +94,12 @@ func runShell(cmd *cobra.Command, args []string, flagCols, flagRows int, system 
 	}
 
 	// 窗口标题带上机器名：滚屏后仍可见（OSC 0）。
-	fmt.Printf("\x1b]0;xnc — %s\x07", ref.Name)
+	label := ref.Label()
+	fmt.Printf("\x1b]0;xnc — %s\x07", label)
 	defer fmt.Printf("\x1b]0;xnc\x07")
 
-	ctx := cmd.Context()
+	sessCtx, cancelSess := context.WithCancel(cmd.Context())
+	defer cancelSess()
 	localClose := make(chan struct{}) // `~.` 或 stdin EOF 触发本地断开
 	stdinDone := make(chan struct{})
 	var debugDump *os.File // XNC_SHELL_DEBUG=<path> 时转储原始 stdin 字节（十六进制）
@@ -129,7 +121,7 @@ func runShell(cmd *cobra.Command, args []string, flagCols, flagRows int, system 
 				}
 				out, disconnect := esc.feed(buf[:n])
 				if len(out) > 0 {
-					wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+					wctx, cancel := context.WithTimeout(sessCtx, 10*time.Second)
 					we := ws.Write(wctx, websocket.MessageBinary, out)
 					cancel()
 					if we != nil {
@@ -138,12 +130,15 @@ func runShell(cmd *cobra.Command, args []string, flagCols, flagRows int, system 
 				}
 				if disconnect {
 					close(localClose)
+					_ = ws.Close(websocket.StatusNormalClosure, "~.")
+					cancelSess()
 					return
 				}
 			}
 			if err != nil {
 				// stdin EOF：主动优雅关闭，让对端结束会话。
 				_ = ws.Close(websocket.StatusNormalClosure, "stdin eof")
+				cancelSess()
 				return
 			}
 		}
@@ -158,7 +153,7 @@ func runShell(cmd *cobra.Command, args []string, flagCols, flagRows int, system 
 			defer tick.Stop()
 			for {
 				select {
-				case <-ctx.Done():
+				case <-sessCtx.Done():
 					return
 				case <-tick.C:
 					c, r, err := term.GetSize(fd)
@@ -168,7 +163,7 @@ func runShell(cmd *cobra.Command, args []string, flagCols, flagRows int, system 
 					lastCols, lastRows = c, r
 					m, _ := proto.NewMsg("SHELL_RESIZE", proto.ShellResize{Cols: c, Rows: r})
 					b, _ := json.Marshal(m)
-					wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+					wctx, cancel := context.WithTimeout(sessCtx, 5*time.Second)
 					_ = ws.Write(wctx, websocket.MessageText, b)
 					cancel()
 				}
@@ -180,18 +175,24 @@ func runShell(cmd *cobra.Command, args []string, flagCols, flagRows int, system 
 
 	// Main loop: ws → stdout.
 	for {
-		typ, data, err := ws.Read(ctx)
+		typ, data, err := ws.Read(sessCtx)
 		if err != nil {
+			select {
+			case <-localClose:
+				fmt.Fprintf(os.Stderr, "\r\n[xnc] disconnected from %s (~.)\r\n", label)
+				return nil
+			default:
+			}
 			if st := websocket.CloseStatus(err); st != -1 {
-				fmt.Fprintf(os.Stderr, "\r\n[xnc] disconnected from %s (close %d)\r\n", ref.Name, st)
+				fmt.Fprintf(os.Stderr, "\r\n[xnc] disconnected from %s (close %d)\r\n", label, st)
 			} else {
-				fmt.Fprintf(os.Stderr, "\r\n[xnc] disconnected from %s\r\n", ref.Name)
+				fmt.Fprintf(os.Stderr, "\r\n[xnc] disconnected from %s\r\n", label)
 			}
 			return nil // exit 命令 / 会话结束 / 本地断开 → 干净退出 0
 		}
 		select {
 		case <-localClose:
-			fmt.Fprintf(os.Stderr, "\r\n[xnc] disconnected from %s (~.)\r\n", ref.Name)
+			fmt.Fprintf(os.Stderr, "\r\n[xnc] disconnected from %s (~.)\r\n", label)
 			return nil
 		default:
 		}
@@ -207,7 +208,7 @@ func runShell(cmd *cobra.Command, args []string, flagCols, flagRows int, system 
 			case "SHELL_BEGIN":
 				var sb proto.ShellBegin
 				if m.Decode(&sb) == nil {
-					fmt.Fprintf(os.Stderr, "\r\n[xnc] connected to %s (%s) — disconnect with ~.\r\n", ref.Name, sb.Shell)
+					fmt.Fprintf(os.Stderr, "\r\n[xnc] connected to %s (%s) — disconnect with ~.\r\n", label, sb.Shell)
 				}
 			case proto.TypeError:
 				var ep proto.ErrorPayload

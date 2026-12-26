@@ -229,7 +229,7 @@ func TestMCPListNodesAndExec(t *testing.T) {
 	assert.False(t, tr.IsError)
 	assert.Equal(t, "prod", gotClusterFilter)
 
-	var nodes []mcpNodeSummary
+	var nodes []nodeDTO
 	require.NoError(t, json.Unmarshal([]byte(text), &nodes))
 	require.Len(t, nodes, 1)
 	assert.Equal(t, execNodeUUID, nodes[0].ID)

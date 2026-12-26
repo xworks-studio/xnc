@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
+
+	"github.com/coder/websocket"
 
 	"xnc/proto"
 )
@@ -70,4 +73,21 @@ func jsonAsAPIErr(err error) *proto.APIError {
 		return nil
 	}
 	return proto.Err(0, proto.CodeInternal, err.Error())
+}
+
+// OpenSession 发起节点会话请求并拨通会话 WebSocket（统一 7 处重复模板）。
+func (c *Client) OpenSession(nodeID, endpoint string, body any) (*websocket.Conn, *proto.APIError) {
+	var created struct {
+		SessionID    string `json:"sessionId"`
+		Token        string `json:"token"`
+		WebsocketURL string `json:"websocketUrl"`
+	}
+	if e := c.Do("POST", "/api/nodes/"+url.PathEscape(nodeID)+"/"+endpoint, body, &created); e != nil {
+		return nil, e
+	}
+	ws, err := dialSession(c.Base, created.WebsocketURL)
+	if err != nil {
+		return nil, proto.Err(0, "NETWORK", err.Error())
+	}
+	return ws, nil
 }
