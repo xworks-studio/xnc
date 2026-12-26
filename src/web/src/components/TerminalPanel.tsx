@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
+import "./terminal.css";
 import { api, APIError } from "../api";
 import { shellOptionsForPlatform, toWsUrl } from "../lib/sessionUtils";
 import type { NodeDTO, SessionStartResponse } from "../types";
@@ -18,10 +19,6 @@ const INITIAL_COLS = 120;
 const INITIAL_ROWS = 30;
 const DISCONNECTED = "\r\n\x1b[90m[xnc] disconnected\x1b[0m\r\n";
 
-/**
- * 可复用的 xterm.js Web Terminal 面板：
- * 既支撑独立路由 /terminal/:id，也支持嵌入单节点集成工作台（NodeDetail Terminal Tab）。
- */
 export default function TerminalPanel({
   nodeId,
   initialNode,
@@ -43,21 +40,34 @@ export default function TerminalPanel({
   const nodeName = initialNode?.name ?? fetchedName;
   const nodePlatform = initialNode?.platform ?? fetchedPlatform;
 
+  // 切换 nodeId 时重置错误/状态，避免残留上一个节点的报错 UI。
+  const prevNodeIdRef = useRef(nodeId);
+  useEffect(() => {
+    if (prevNodeIdRef.current !== nodeId) {
+      prevNodeIdRef.current = nodeId;
+      const t = window.setTimeout(() => {
+        setStartError(null);
+        setShell(null);
+        setStatus("connecting");
+        setSelectedShell("auto");
+      }, 0);
+      return () => window.clearTimeout(t);
+    }
+  }, [nodeId]);
+
   useEffect(() => {
     if (initialNode) return;
-    let alive = true;
-    api<NodeDTO>(`/api/nodes/${nodeId}`)
+    const ac = new AbortController();
+    api<NodeDTO>(`/api/nodes/${nodeId}`, { signal: ac.signal })
       .then((n) => {
-        if (!alive) return;
+        if (ac.signal.aborted) return;
         setFetchedName(n.name);
         setFetchedPlatform(n.platform);
       })
       .catch(() => {
         /* status bar falls back to the node id */
       });
-    return () => {
-      alive = false;
-    };
+    return () => ac.abort();
   }, [nodeId, initialNode]);
 
   useEffect(() => {
@@ -65,6 +75,7 @@ export default function TerminalPanel({
     const container = containerRef.current;
     if (!container) return;
 
+    const ac = new AbortController();
     const encoder = new TextEncoder();
     let term: XTerm | null = null;
     let fitAddon: FitAddon | null = null;
@@ -73,6 +84,16 @@ export default function TerminalPanel({
     let cleanupExtra: (() => void) | null = null;
     let sentCols = INITIAL_COLS;
     let sentRows = INITIAL_ROWS;
+
+    const safeFit = () => {
+      if (!fitAddon || disposed || !container.isConnected) return;
+      if (container.clientWidth === 0 || container.clientHeight === 0) return;
+      try {
+        fitAddon.fit();
+      } catch {
+        /* xterm renderer may not be mounted yet */
+      }
+    };
 
     const sendResize = (cols: number, rows: number) => {
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
@@ -93,9 +114,10 @@ export default function TerminalPanel({
     api<SessionStartResponse>(`/api/nodes/${nodeId}/shell`, {
       method: "POST",
       body: JSON.stringify(reqBody),
+      signal: ac.signal,
     })
       .then((res) => {
-        if (disposed) return;
+        if (disposed || ac.signal.aborted) return;
 
         term = new XTerm({
           cursorBlink: true,
@@ -113,7 +135,7 @@ export default function TerminalPanel({
         fitAddon = new FitAddon();
         term.loadAddon(fitAddon);
         term.open(container);
-        fitAddon.fit();
+        safeFit();
 
         term.onData((data) => {
           if (ws && ws.readyState === WebSocket.OPEN) {
@@ -147,26 +169,28 @@ export default function TerminalPanel({
             term.write(new Uint8Array(ev.data as ArrayBuffer));
           }
         };
+        ws.onerror = () => {
+          if (disposed || !term) return;
+          term.write("\r\n\x1b[31m[xnc] websocket error\x1b[0m\r\n");
+          setStatus("disconnected");
+        };
         ws.onclose = () => {
           if (disposed || !term) return;
           setStatus("disconnected");
           term.write(DISCONNECTED);
         };
 
-        const refit = () => {
-          if (disposed || !fitAddon) return;
-          fitAddon.fit();
-        };
-        window.addEventListener("resize", refit);
-        const observer = new ResizeObserver(refit);
-        observer.observe(container);
+        window.addEventListener("resize", safeFit);
+        const observer =
+          typeof ResizeObserver !== "undefined" ? new ResizeObserver(safeFit) : null;
+        observer?.observe(container);
         cleanupExtra = () => {
-          window.removeEventListener("resize", refit);
-          observer.disconnect();
+          window.removeEventListener("resize", safeFit);
+          observer?.disconnect();
         };
       })
       .catch((err) => {
-        if (disposed) return;
+        if (disposed || ac.signal.aborted) return;
         setStatus("disconnected");
         if (err instanceof APIError && err.code === "FORBIDDEN") {
           setStartError("Permission denied — viewers cannot open a terminal");
@@ -179,6 +203,7 @@ export default function TerminalPanel({
 
     return () => {
       disposed = true;
+      ac.abort();
       cleanupExtra?.();
       ws?.close();
       term?.dispose();
@@ -233,11 +258,7 @@ export default function TerminalPanel({
             </Link>
           )}
           {status === "disconnected" && !startError && (
-            <button
-              type="button"
-              className="secondary small"
-              onClick={() => triggerReconnect()}
-            >
+            <button type="button" className="secondary small" onClick={() => triggerReconnect()}>
               Reconnect
             </button>
           )}
@@ -261,7 +282,9 @@ export default function TerminalPanel({
       )}
 
       <div className="term-footer">
-        <span>UTF-8 · Binary VT WebSocket · {nodePlatform === "linux" ? "Direct PTY" : "ConPTY"}</span>
+        <span>
+          UTF-8 · Binary VT WebSocket · {nodePlatform === "linux" ? "Direct PTY" : "ConPTY"}
+        </span>
         <span>{status === "connected" ? "Stream active" : status}</span>
       </div>
     </div>

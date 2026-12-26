@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../api";
-import { useAuth } from "../auth";
+import { useAuth } from "../useAuth";
 import KpiCard from "../components/KpiCard";
 import { formatRelativeTime } from "../reltime";
 import type { AdminRelayDTO, AdminSessionDTO } from "../types";
@@ -93,45 +93,69 @@ export default function Monitor() {
   const [killBusyId, setKillBusyId] = useState<string | null>(null);
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
 
-  const fetchAll = useCallback(async () => {
-    try {
-      const next = await api<RtvStats>("/api/rtv/stats");
-      setStats(next);
-      setFailed(false);
-      const list = next.relays ?? [];
-      const mbpsOut = list.reduce((acc, r) => acc + (r.stats?.mbpsOut ?? 0), 0);
-      const sess = list.reduce((acc, r) => acc + (r.stats?.sessions ?? 0), 0);
-      setHistory((prev) => [...prev.slice(-(MAX_HISTORY - 1)), { ts: Date.now(), mbpsOut, sessions: sess }]);
-    } catch {
-      setFailed(true);
-    }
+  const fetchAll = useCallback(
+    async (opts?: { signal?: AbortSignal; recordSample?: boolean }) => {
+      const signal = opts?.signal;
+      const tasks: Promise<unknown>[] = [api<RtvStats>("/api/rtv/stats", { signal })];
+      if (isAdmin) {
+        tasks.push(
+          api<AdminRelayDTO[]>("/api/admin/relays", { signal }),
+          api<AdminSessionDTO[]>("/api/admin/sessions", { signal }),
+        );
+      }
+      const results = await Promise.allSettled(tasks);
+      if (signal?.aborted) return;
 
-    if (!isAdmin) return;
+      const statsRes = results[0];
+      if (statsRes.status === "fulfilled") {
+        const next = statsRes.value as RtvStats;
+        setStats(next);
+        setFailed(false);
+        if (opts?.recordSample !== false) {
+          const list = next.relays ?? [];
+          const mbpsOut = list.reduce((acc, r) => acc + (r.stats?.mbpsOut ?? 0), 0);
+          const sess = list.reduce((acc, r) => acc + (r.stats?.sessions ?? 0), 0);
+          setHistory((prev) => [
+            ...prev.slice(-(MAX_HISTORY - 1)),
+            { ts: Date.now(), mbpsOut, sessions: sess },
+          ]);
+        }
+      } else {
+        setFailed(true);
+      }
 
-    try {
-      setAdminRelays(await api<AdminRelayDTO[]>("/api/admin/relays"));
-      setRelaysError(null);
-    } catch (err) {
-      setRelaysError(err instanceof Error ? err.message : "failed to load relay inventory");
-    }
+      if (!isAdmin) return;
 
-    try {
-      setSessions(await api<AdminSessionDTO[]>("/api/admin/sessions"));
-      setSessionsError(null);
-    } catch (err) {
-      setSessionsError(err instanceof Error ? err.message : "failed to load active sessions");
-    }
-  }, [isAdmin]);
+      const relaysRes = results[1];
+      if (relaysRes.status === "fulfilled") {
+        setAdminRelays(relaysRes.value as AdminRelayDTO[]);
+        setRelaysError(null);
+      } else {
+        const err = relaysRes.reason;
+        setRelaysError(err instanceof Error ? err.message : "failed to load relay inventory");
+      }
+
+      const sessionsRes = results[2];
+      if (sessionsRes.status === "fulfilled") {
+        setSessions(sessionsRes.value as AdminSessionDTO[]);
+        setSessionsError(null);
+      } else {
+        const err = sessionsRes.reason;
+        setSessionsError(err instanceof Error ? err.message : "failed to load active sessions");
+      }
+    },
+    [isAdmin],
+  );
 
   useEffect(() => {
-    let alive = true;
+    const ac = new AbortController();
     const tick = () => {
-      if (alive) void fetchAll();
+      if (!ac.signal.aborted) void fetchAll({ signal: ac.signal, recordSample: true });
     };
     const init = window.setTimeout(tick, 0);
     const t = window.setInterval(tick, REFRESH_MS);
     return () => {
-      alive = false;
+      ac.abort();
       window.clearTimeout(init);
       window.clearInterval(t);
     };
@@ -147,7 +171,7 @@ export default function Monitor() {
         body: JSON.stringify({ status }),
       });
       setRelayNotice(`Relay ${relayId} → ${status}`);
-      await fetchAll();
+      await fetchAll({ recordSample: false });
     } catch (err) {
       setRelaysError(err instanceof Error ? err.message : "failed to update relay status");
     } finally {
@@ -165,7 +189,7 @@ export default function Monitor() {
       });
       setKillConfirmId(null);
       setSessionNotice(`Session ${sessionId.slice(0, 8)} terminated`);
-      await fetchAll();
+      await fetchAll({ recordSample: false });
     } catch (err) {
       setSessionsError(err instanceof Error ? err.message : "failed to kill session");
     } finally {
@@ -235,7 +259,7 @@ export default function Monitor() {
           <span className="badge badge-online">
             {summary.activeRelays} relay{summary.activeRelays === 1 ? "" : "s"} active
           </span>
-          <button type="button" className="small" onClick={() => void fetchAll()}>
+          <button type="button" className="small" onClick={() => void fetchAll({ recordSample: false })}>
             Refresh
           </button>
         </div>

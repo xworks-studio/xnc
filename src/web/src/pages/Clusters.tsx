@@ -37,24 +37,33 @@ export default function Clusters() {
   const [dialogBusy, setDialogBusy] = useState(false);
   const [dialogError, setDialogError] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (signal?: AbortSignal) => {
     try {
-      setClusters(await api<ClusterDTO[]>("/api/clusters"));
+      const list = await api<ClusterDTO[]>("/api/clusters", { signal });
+      if (signal?.aborted) return;
+      setClusters(list);
       setError(null);
     } catch (err) {
+      if (signal?.aborted) return;
       setError(err instanceof Error ? err.message : "failed to load clusters");
     }
   }, []);
 
   useEffect(() => {
-    void load();
+    const ac = new AbortController();
+    const init = window.setTimeout(() => void load(ac.signal), 0);
+    return () => {
+      ac.abort();
+      window.clearTimeout(init);
+    };
   }, [load]);
 
-  const loadMembers = useCallback(async (clusterId: string) => {
+  const loadMembers = useCallback(async (clusterId: string, signal?: AbortSignal) => {
     try {
-      setMembers(await api<MemberDTO[]>(`/api/clusters/${clusterId}/members`));
+      const list = await api<MemberDTO[]>(`/api/clusters/${clusterId}/members`, { signal });
+      if (!signal?.aborted) setMembers(list);
     } catch {
-      setMembers(null);
+      if (!signal?.aborted) setMembers(null);
     }
   }, []);
 
@@ -62,16 +71,23 @@ export default function Clusters() {
   const filtered = query.trim()
     ? clustersList.filter((c) => c.name.toLowerCase().includes(query.trim().toLowerCase()))
     : clustersList;
-  // 选中项被过滤掉时回落到第一项，详情区始终有内容。
   const selected =
     filtered.find((c) => c.id === selectedId) ?? filtered[0] ?? null;
+  const activeClusterId = selected?.id ?? null;
 
   useEffect(() => {
-    setMembers(null);
-    setPanelError(null);
-    setMemberEmail("");
-    if (selected) void loadMembers(selected.id);
-  }, [selected?.id, loadMembers]);
+    const ac = new AbortController();
+    const init = window.setTimeout(() => {
+      setMembers(null);
+      setPanelError(null);
+      setMemberEmail("");
+      if (activeClusterId) void loadMembers(activeClusterId, ac.signal);
+    }, 0);
+    return () => {
+      ac.abort();
+      window.clearTimeout(init);
+    };
+  }, [activeClusterId, loadMembers]);
 
   async function onCreate(e: FormEvent) {
     e.preventDefault();
@@ -221,7 +237,7 @@ export default function Clusters() {
             onChange={(e) => setQuery(e.target.value)}
             aria-label="Search clusters"
           />
-          <button onClick={() => { setCreateOpen(true); setDialogError(null); }}>
+          <button type="button" onClick={() => { setCreateOpen(true); setDialogError(null); }}>
             New cluster
           </button>
         </div>
@@ -268,6 +284,7 @@ export default function Clusters() {
                   </Link>
                   {canLeave && (
                     <button
+                      type="button"
                       className="secondary small"
                       onClick={() => { setLeaveTarget(selected); setDialogError(null); }}
                     >
@@ -277,6 +294,7 @@ export default function Clusters() {
                   {isOwner && (
                     <>
                       <button
+                        type="button"
                         className="secondary small"
                         onClick={() => {
                           setRenameTarget(selected);
@@ -287,6 +305,7 @@ export default function Clusters() {
                         Rename
                       </button>
                       <button
+                        type="button"
                         className="danger small"
                         onClick={() => { setDeleteTarget(selected); setDialogError(null); }}
                       >
@@ -457,10 +476,10 @@ export default function Clusters() {
           </p>
           {dialogError && <div className="form-error" role="alert">{dialogError}</div>}
           <div className="modal-foot">
-            <button className="secondary" onClick={() => setDeleteTarget(null)}>
+            <button type="button" className="secondary" onClick={() => setDeleteTarget(null)}>
               Cancel
             </button>
-            <button className="danger" disabled={dialogBusy} onClick={() => void onDelete()}>
+            <button type="button" className="danger" disabled={dialogBusy} onClick={() => void onDelete()}>
               {dialogBusy ? "Deleting…" : "Delete cluster"}
             </button>
           </div>
@@ -474,10 +493,10 @@ export default function Clusters() {
           </p>
           {dialogError && <div className="form-error" role="alert">{dialogError}</div>}
           <div className="modal-foot">
-            <button className="secondary" onClick={() => setLeaveTarget(null)}>
+            <button type="button" className="secondary" onClick={() => setLeaveTarget(null)}>
               Cancel
             </button>
-            <button className="danger" disabled={dialogBusy} onClick={() => void onLeaveCluster()}>
+            <button type="button" className="danger" disabled={dialogBusy} onClick={() => void onLeaveCluster()}>
               {dialogBusy ? "Leaving…" : "Leave cluster"}
             </button>
           </div>

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link, NavLink, useNavigate } from "react-router-dom";
-import { useAuth } from "../auth";
+import { useAuth } from "../useAuth";
 import {
   AuditIcon,
   BrandMark,

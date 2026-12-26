@@ -6,9 +6,6 @@ export const MAGIC = 'MVP1';
 export const FLAG_SOF = 0x01;
 export const FLAG_EOF = 0x02;
 export const FLAG_PIC = 0x04;
-export const FLAG_PARITY = 0x08;
-
-const dv = new DataView(new ArrayBuffer(HDR_LEN));
 
 /**
  * 解析包头。返回 null 表示非法（含 magic 校验）。

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { useAuth } from "../auth";
+import { useAuth } from "../useAuth";
 import { BrandMark } from "../components/Icons";
 import { formatRelativeTime } from "../reltime";
 
@@ -42,20 +42,20 @@ function ChannelCard({
   const installerHref = `/installer?channel=${channel}${manifestQ}`;
 
   useEffect(() => {
-    let cancelled = false;
-    fetch(`/installer.json?channel=${channel}${manifestQ}`)
+    const ac = new AbortController();
+    fetch(`/installer.json?channel=${channel}${manifestQ}`, { signal: ac.signal })
       .then(async (res) => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         return (await res.json()) as SetupManifest;
       })
       .then((m) => {
-        if (!cancelled) setState({ kind: "ready", manifest: m });
+        if (!ac.signal.aborted) setState({ kind: "ready", manifest: m });
       })
       .catch(() => {
-        if (!cancelled) setState({ kind: "missing" });
+        if (!ac.signal.aborted) setState({ kind: "missing" });
       });
     return () => {
-      cancelled = true;
+      ac.abort();
     };
   }, [channel, manifestQ]);
 
@@ -205,8 +205,8 @@ export default function Download() {
         {platform === "windows" ? (
           <>
             <div className="download-channels">
-              <ChannelCard channel="stable" platform="windows" title="Stable" note="Recommended" />
-              <ChannelCard channel="dev" platform="windows" title="Dev" note="Latest builds" />
+              <ChannelCard key="win-stable" channel="stable" platform="windows" title="Stable" note="Recommended" />
+              <ChannelCard key="win-dev" channel="dev" platform="windows" title="Dev" note="Latest builds" />
             </div>
             <section className="card download-steps">
               <h2>Install in three steps</h2>
@@ -243,8 +243,8 @@ export default function Download() {
               </p>
             </section>
             <div className="download-channels">
-              <ChannelCard channel="stable" platform="linux" title="Stable" note="Recommended" />
-              <ChannelCard channel="dev" platform="linux" title="Dev" note="Latest builds" />
+              <ChannelCard key="lin-stable" channel="stable" platform="linux" title="Stable" note="Recommended" />
+              <ChannelCard key="lin-dev" channel="dev" platform="linux" title="Dev" note="Latest builds" />
             </div>
             <section className="card download-steps">
               <h2>Then</h2>

@@ -1,0 +1,115 @@
+/* ==================== Terminal Page & Embedded Panel ==================== */
+
+.term-page {
+  height: 100%;
+  min-height: 480px;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  border: 1px solid var(--border-default);
+  background: var(--bg-canvas);
+  box-shadow: var(--shadow-card);
+}
+
+.term-page.embedded {
+  height: 540px;
+}
+
+.term-statusbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+  padding: 10px 16px;
+  font-size: 12px;
+  flex-wrap: wrap;
+}
+
+.term-statusbar .term-node {
+  font-weight: 600;
+  color: var(--text-primary);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.term-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.term-shell-picker {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.term-shell-picker select {
+  width: auto;
+  padding: 4px 10px;
+  font-size: 12px;
+  font-family: var(--font-mono);
+}
+
+.term-conn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.term-conn::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.term-conn-connecting {
+  background: var(--status-warn-tint);
+  color: var(--status-warn);
+}
+
+.term-conn-connected {
+  background: var(--status-ok-tint);
+  color: var(--status-ok);
+}
+
+.term-conn-disconnected {
+  background: var(--status-danger-tint);
+  color: var(--status-danger);
+}
+
+.term-container {
+  flex: 1;
+  min-height: 0;
+  background: var(--bg-canvas);
+  padding: 10px 6px 10px 14px;
+}
+
+.term-error {
+  margin: 18px;
+}
+
+.term-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 16px;
+  background: var(--bg-sidebar);
+  border-top: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}

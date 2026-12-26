@@ -12,6 +12,7 @@
  */
 
 export const TOKEN_KEY = "xnc_token";
+export const USER_KEY = "xnc_user";
 
 export class APIError extends Error {
   readonly code: string;
@@ -47,6 +48,7 @@ export async function api<T>(path: string, opts?: ApiOptions): Promise<T> {
   // 跳过清 token + 跳转，落入下方 !res.ok 路径页内展示服务端错误。
   if (res.status === 401 && on401 !== "throw" && window.location.pathname !== "/login") {
     localStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(USER_KEY);
     window.location.assign("/login");
     throw new APIError("unauthorized", "session expired");
   }
