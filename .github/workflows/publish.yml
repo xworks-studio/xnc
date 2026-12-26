@@ -94,15 +94,20 @@ jobs:
         shell: pwsh
         run: |
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          $pfx = "$env:RUNNER_TEMP\codesign.pfx"
           powershell -NoProfile -ExecutionPolicy Bypass -File src\installer\build.ps1 `
-            -Version $env:VERSION -Channel $env:CHANNEL -ISCC $iscc
-          $name = "XNC-Installer$(if ($env:CHANNEL -eq 'dev') {'-dev'})-$env:VERSION.exe"
+            -Version $env:VERSION -Channel $env:CHANNEL -ISCC $iscc -PfxPath $pfx -RequireSigned
+          if ($LASTEXITCODE -ne 0) { throw "build.ps1 failed (exit $LASTEXITCODE)" }
+          $suffix = if ($env:CHANNEL -eq 'dev' -and -not $env:VERSION.EndsWith('-dev')) { '-dev' } else { '' }
+          $name = "XNC-Installer$suffix-$env:VERSION.exe"
+          if (-not (Test-Path "bin\$name")) { throw "expected installer artifact not found: bin\$name" }
           "ARTIFACT=bin\$name" | Out-File $env:GITHUB_ENV -Append utf8
 
       - name: create immutable tag at main HEAD
         # 构建成功后才打 tag：构建/签名失败不产生孤儿 tag，可直接重触发。
         shell: pwsh
         run: |
+          if (-not (Test-Path $env:ARTIFACT)) { throw "refusing to tag: missing artifact $env:ARTIFACT" }
           git config user.name "xnc-release-bot"
           git config user.email "release@xnc.app"
           $tag = "v$env:VERSION"

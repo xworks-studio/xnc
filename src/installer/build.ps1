@@ -17,6 +17,8 @@ param(
     [string]$Version = "0.0.0-dev",
     [ValidateSet("stable", "dev")][string]$Channel = "stable",
     [string]$ISCC = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+    [string]$PfxPath = "",
+    [switch]$RequireSigned,
     [switch]$ReuseNative,
     [switch]$SkipIdd
 )
@@ -177,14 +179,16 @@ foreach ($vt in $versionTargets) {
 # (gitignored) + password in env XNC_CODESIGN_PASSWORD (deploy/.env on dev
 # machines). No pfx -> warn + unsigned build (never block keyless builders).
 $signCert = $null
-$pfxPath = Join-Path $PSScriptRoot "codesign.pfx"
+$pfxPath = if ($PfxPath) { $PfxPath } else { Join-Path $PSScriptRoot "codesign.pfx" }
 if (Test-Path $pfxPath) {
-    if (-not $env:XNC_CODESIGN_PASSWORD) { throw "codesign.pfx found but XNC_CODESIGN_PASSWORD is not set" }
+    if (-not $env:XNC_CODESIGN_PASSWORD) { throw "codesign pfx found at $pfxPath but XNC_CODESIGN_PASSWORD is not set" }
     $signCert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
         $pfxPath, $env:XNC_CODESIGN_PASSWORD)
     Write-Output "build.ps1: signing with cert $($signCert.Subject)"
+} elseif ($RequireSigned) {
+    throw "build.ps1: -RequireSigned specified but pfx not found at $pfxPath"
 } else {
-    Write-Warning "build.ps1: installer\codesign.pfx not found - building UNSIGNED"
+    Write-Warning "build.ps1: $pfxPath not found - building UNSIGNED"
 }
 # 时间戳服务器：构建前用系统 curl.exe（独立于 WinHTTP 栈）3 秒探测选定一
 # 个可达者；全不可达则免时间戳（自签过渡期可接受，正式 CA 后改强制）。
@@ -262,9 +266,10 @@ $setupVersion = $parts -join "."
 # CertThumb: 签名构建时传指纹，安装器据此装卸本机证书信任（xnc.iss）。
 if (-not (Test-Path $ISCC)) { throw "ISCC.exe not found at $ISCC (pass -ISCC <path>)" }
 $thumb = if ($signCert) { $signCert.Thumbprint } else { "" }
+$hasIdd = if ($iddBuilt) { "1" } else { "0" }
 Push-Location $PSScriptRoot
 try {
-    & $ISCC "/DVersion=$Version" "/DChannel=$Channel" "/DSetupVersion=$setupVersion" "/DCertThumb=$thumb" "xnc.iss"
+    & $ISCC "/DVersion=$Version" "/DChannel=$Channel" "/DSetupVersion=$setupVersion" "/DCertThumb=$thumb" "/DHasIdd=$hasIdd" "xnc.iss"
     if ($LASTEXITCODE -ne 0) { throw "ISCC failed (exit $LASTEXITCODE)" }
 } finally { Pop-Location }
 

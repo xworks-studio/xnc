@@ -27,9 +27,10 @@ def load_env(prefix):
 
 
 CADDYFILE = """{{
-    # UDP443 归 relay 的 WT 腿——禁 h3（caddy 只绑 TCP，避免冲突）。
+    # UDP443 归 relay 的 WT 腿——禁 h3（caddy 只绑 TCP，避免冲突）；
+    # 禁 h2：浏览器 RFC 8441 extended CONNECT WS 转发兼容性问题，统一 h1。
     servers {{
-        protocols h1 h2
+        protocols h1
     }}
 }}
 
@@ -58,16 +59,21 @@ def main():
 
     cli = paramiko.SSHClient()
     cli.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    user = env.get("ssh_user", "root")
     cli.connect(env["ssh_host"], port=int(env.get("ssh_port", "22")),
-                username=env.get("ssh_user", "root"),
+                username=user,
                 password=env.get("ssh_password", ""),
                 look_for_keys=False, allow_agent=False)
-    print(f"[caddy] connected: {env['ssh_user']}@{env['ssh_host']}")
+    print(f"[caddy] connected: {user}@{env['ssh_host']}")
 
     ver, _ = run(cli, "caddy version 2>/dev/null || echo MISSING")
     if ver == "MISSING":
         print("[caddy] installing from ubuntu repo...")
         out, err = run(cli, "DEBIAN_FRONTEND=noninteractive apt-get install -y caddy 2>&1 | tail -2", timeout=300)
+        if out:
+            print(f"[caddy] {out}")
+        if err:
+            print(f"[caddy:stderr] {err}")
         ver, _ = run(cli, "caddy version 2>/dev/null || echo MISSING")
         if ver == "MISSING":
             sys.exit("caddy install failed")

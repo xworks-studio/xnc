@@ -1,6 +1,6 @@
 # 代码模块统一在 src/ 下（2026-09-09 重构）；bin/（产物）、deploy/（运维）
 # 留在仓库根。
-MODULES := src/proto src/rtv src/relay src/server src/agent src/cli src/uiahost src/mockagent src/shellsmoke src/tools/desktopreport src/tools/nalcheck src/tools/rtvload
+MODULES := src/proto src/rtv src/relay src/server src/agent src/cli src/shellhost src/uiahost src/mockagent src/shellsmoke src/tools/desktopreport src/tools/nalcheck src/tools/rtvload
 
 # 版本注入（版本单一来源）：构建时经 -ldflags 注入，缺省回落 0.0.0-dev。
 # 例: make build-prod VERSION=0.4.6   （安装器打包版本须与注入值一致）
@@ -10,7 +10,7 @@ SERVER_LDFLAGS := -X xnc/server/internal/version.Version=$(VERSION)
 
 .PHONY: build build-prod test fmt sqlc
 build:
-	@for m in $(MODULES); do (cd $$m && go build ./...); done
+	@set -e; for m in $(MODULES); do (cd $$m && go build ./...); done
 build-prod: build-agent build-server
 build-agent:
 	cd src/agent && go build -ldflags "$(AGENT_LDFLAGS)" -o ../../bin/xnc-agent$(EXE) ./cmd/xnc-agent
@@ -26,9 +26,9 @@ CHANNEL ?= stable
 installer:
 	powershell -NoProfile -ExecutionPolicy Bypass -File src/installer/build.ps1 -Version $(VERSION) -Channel $(CHANNEL)
 test:
-	@for m in $(MODULES); do (cd $$m && go test ./...); done
+	@set -e; for m in $(MODULES); do (cd $$m && go test ./...); done
 fmt:
-	@for m in $(MODULES); do (cd $$m && gofmt -l -w .); done
+	@set -e; for m in $(MODULES); do (cd $$m && gofmt -l -w .); done
 sqlc:
 	cd src/server && sqlc generate
 

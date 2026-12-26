@@ -84,8 +84,20 @@ if [ -f "$PAYLOAD_DIR/systemd/xnc-agent.service" ]; then
 fi
 chmod 0755 "$STAGE/bin"/*
 DEST="$PREFIX/versions/$VERSION"
-rm -rf "$DEST"
-mv "$STAGE" "$DEST"
+BACKUP=""
+if [ -d "$DEST" ]; then
+    BACKUP="$PREFIX/versions/.bak-$VERSION.$$"
+    mv "$DEST" "$BACKUP"
+fi
+if ! mv "$STAGE" "$DEST"; then
+    if [ -n "$BACKUP" ] && [ -d "$BACKUP" ]; then
+        mv "$BACKUP" "$DEST"
+    fi
+    die "failed to move staged version into $DEST"
+fi
+if [ -n "$BACKUP" ]; then
+    rm -rf "$BACKUP"
+fi
 trap - EXIT
 
 # current 原子切换 + 顶层便捷链接。
@@ -111,9 +123,9 @@ else
     log "no systemd unit in payload; service not configured"
 fi
 
-# 版本修剪：保留最近 KEEP_VERSIONS 个（名字序≈版本序），current 目标永不删。
+# 版本修剪：优先按 semver（sort -V -r），缺省回退字典序；current 目标永不删。
 # shellcheck disable=SC2012
-ls "$PREFIX/versions" | sort -r | awk -v keep="$KEEP_VERSIONS" -v cur="$VERSION" '
+ls "$PREFIX/versions" | grep -v '^\.bak-' | (sort -V -r 2>/dev/null || sort -r) | awk -v keep="$KEEP_VERSIONS" -v cur="$VERSION" '
     $0 == cur { next }
     { n++; if (n > keep - 1) print }
 ' | while IFS= read -r v; do

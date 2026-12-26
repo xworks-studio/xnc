@@ -1,9 +1,10 @@
-# make-cert.ps1 - 一次性生成自签代码签名证书（过渡方案，spec §13；正式
+﻿# make-cert.ps1 - 一次性生成自签代码签名证书（过渡方案，spec §13；正式
 # Authenticode CA 落地后由其取代）。产物：codesign.cer（公钥，入库供机群
 # 导入信任）+ codesign.pfx（私钥，gitignored，勿外传）；随机密码追加到
 # deploy/.env 的 XNC_CODESIGN_PASSWORD。
 $ErrorActionPreference = "Stop"
-$root = Split-Path -Parent $PSScriptRoot
+# 脚本位于 <repo>/src/installer，需上跳两层到达仓库根。
+$root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $cer = Join-Path $PSScriptRoot "codesign.cer"
 $pfx = Join-Path $PSScriptRoot "codesign.pfx"
 

@@ -33,6 +33,10 @@
 #ifndef CertThumb
   #define CertThumb ""
 #endif
+// 是否打进 IDD 虚拟显示器驱动（build.ps1 按 WDK 构建结果传入；0 = 无 WDK/dryrun）
+#ifndef HasIdd
+  #define HasIdd "0"
+#endif
 
 [Setup]
 ; Fixed AppId: upgrades/uninstalls match previous installs (same id = same
@@ -79,9 +83,11 @@ Name: "shell"; Description: "XNC Shell (ConPTY shell sessions)"; Types: full cus
 ; computer-use（2026-11-13 原生设计）：UIA 语义面会话引擎；无服务、无
 ; 状态目录——core 按会话拉起，日志归 ProgramData XNC logs xnc-uia.log。
 Name: "cu"; Description: "XNC Computer-Use (UIA semantic GUI automation)"; Types: full custom
+#if HasIdd == "1"
 ; IDD 虚拟显示器（可选；驱动本身惰性——显示器由 agent 在桌面会话触发时动态
 ; 创建，默认不产生任何虚拟屏）。IddCx 需 Win10 19041+。
 Name: "idd"; Description: "XWorks XNC Virtual Display (IDD 虚拟显示器)"; Types: full custom; MinVersion: 10.0.19041
+#endif
 
 [Files]
 ; Five binaries from bin\ (built by installer/build.ps1). Agent + CLI are a
@@ -94,12 +100,14 @@ Source: "..\..\bin\xnc-shell.exe"; DestDir: "{app}"; Components: shell; Flags: i
 Source: "..\..\bin\xnc-uia.exe"; DestDir: "{app}"; Components: cu; Flags: ignoreversion
 ; 签名公钥：安装时导入本机信任（自签过渡期的机群信任分发；正式 CA 后移除）
 Source: "codesign.cer"; DestDir: "{tmp}"; Flags: ignoreversion
+#if HasIdd == "1"
 ; IDD 虚拟显示器驱动包（组件 idd；built by installer/build.ps1 的
 ; Build-IddDriver 步骤，dll+cat 用同一自签证书签名——信任装卸与 exe 共用
 ; InstallSignTrust 流程）
 Source: "..\..\bin\driver\xncidd\XncIdd.dll"; DestDir: "{app}\driver\xncidd"; Components: idd; Flags: ignoreversion
 Source: "..\..\bin\driver\xncidd\XncIdd.inf"; DestDir: "{app}\driver\xncidd"; Components: idd; Flags: ignoreversion
 Source: "..\..\bin\driver\xncidd\XncIdd.cat"; DestDir: "{app}\driver\xncidd"; Components: idd; Flags: ignoreversion
+#endif
 
 [Dirs]
 ; 运行日志/会话临时目录（2026-09-15 规范 §3）：agent 运行时也会按需创建
@@ -195,6 +203,13 @@ end;
 
 // ---- embedded PowerShell ----
 
+// Escapes single quotes for embedding values inside PowerShell single-quoted literals.
+function PsQuoteEscape(S: String): String;
+begin
+  Result := S;
+  StringChangeEx(Result, '''', '''''', True);
+end;
+
 // Prep script (spec 9.3 step 2 / spec 8 steps 2-3): stop+delete both services
 // (agent first, core second), kill residual desktop/shell processes whose
 // image lives under the install dir, drop historical *.old and (install path
@@ -261,9 +276,9 @@ begin
     '}' + #13#10 +
     'Log ''prep: done''' + #13#10 +
     'exit 0';
-  StringChangeEx(Result, '@INSTALLDIR@', InstallDir, True);
-  StringChangeEx(Result, '@LOGFILE@', LogFile, True);
-  StringChangeEx(Result, '@RENAMECLI@', RenameCli, True);
+  StringChangeEx(Result, '@INSTALLDIR@', PsQuoteEscape(InstallDir), True);
+  StringChangeEx(Result, '@LOGFILE@', PsQuoteEscape(LogFile), True);
+  StringChangeEx(Result, '@RENAMECLI@', PsQuoteEscape(RenameCli), True);
 end;
 
 // Post-install script (spec 3.2 / 9.3 steps 4-5): recreate XNCCore (core
@@ -363,11 +378,11 @@ begin
     'Start-AndPoll ''XNCAgent''' + #13#10 +
     'Log ''post: done''' + #13#10 +
     'exit 0';
-  StringChangeEx(Result, '@INSTALLDIR@', InstallDir, True);
-  StringChangeEx(Result, '@STATEDIR@', StateDir, True);
-  StringChangeEx(Result, '@WITHCORE@', WithCore, True);
-  StringChangeEx(Result, '@SETUPEXE@', SetupExe, True);
-  StringChangeEx(Result, '@LOGFILE@', LogFile, True);
+  StringChangeEx(Result, '@INSTALLDIR@', PsQuoteEscape(InstallDir), True);
+  StringChangeEx(Result, '@STATEDIR@', PsQuoteEscape(StateDir), True);
+  StringChangeEx(Result, '@WITHCORE@', PsQuoteEscape(WithCore), True);
+  StringChangeEx(Result, '@SETUPEXE@', PsQuoteEscape(SetupExe), True);
+  StringChangeEx(Result, '@LOGFILE@', PsQuoteEscape(LogFile), True);
 end;
 
 // ---- HKLM PATH (spec 3.2) ----
@@ -698,6 +713,7 @@ begin
   if CurStep <> ssPostInstall then
     Exit;
   InstallSignTrust();
+#if HasIdd == "1"
   if WizardIsComponentSelected('idd') then
   begin
     InstallIddDriver();
@@ -711,6 +727,7 @@ begin
       RemoveIddDriver();
     RegWriteDWordValue(HKEY_LOCAL_MACHINE, UninstallKey, 'IddInstalled', 0);
   end;
+#endif
   if WizardIsComponentSelected('desktop') then
     withCore := '1'
   else
