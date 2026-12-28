@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { api } from "../api";
 import { useAuth } from "../useAuth";
+import { usePolling } from "../hooks/usePolling";
 import Drawer from "../components/Drawer";
 import KpiCard from "../components/KpiCard";
 import StatusBadge from "../components/StatusBadge";
@@ -61,16 +62,7 @@ export default function Nodes() {
     [cluster],
   );
 
-  useEffect(() => {
-    const ac = new AbortController();
-    const init = window.setTimeout(() => void load(ac.signal), 0);
-    const timer = window.setInterval(() => void load(ac.signal), REFRESH_MS);
-    return () => {
-      ac.abort();
-      window.clearTimeout(init);
-      window.clearInterval(timer);
-    };
-  }, [load]);
+  usePolling((signal) => load(signal), REFRESH_MS, cluster);
 
   useEffect(() => {
     const ac = new AbortController();

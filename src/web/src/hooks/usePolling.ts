@@ -1,7 +1,14 @@
 import { useEffect, useRef } from "react";
 
-/** 周期轮询 hook：挂载立即触发（setTimeout 0 避免同步 setState 告警），卸载自动中止。 */
-export function usePolling(fn: (signal: AbortSignal) => void | Promise<void>, intervalMs: number) {
+/**
+ * 周期轮询 hook：挂载立即触发（setTimeout 0 避免同步 setState 告警），
+ * intervalMs 或 resetKey 变化时立即中止旧请求并重新调度，卸载自动中止。
+ */
+export function usePolling(
+  fn: (signal: AbortSignal) => void | Promise<void>,
+  intervalMs: number,
+  resetKey?: unknown,
+) {
   const fnRef = useRef(fn);
   useEffect(() => {
     fnRef.current = fn;
@@ -19,5 +26,5 @@ export function usePolling(fn: (signal: AbortSignal) => void | Promise<void>, in
       window.clearTimeout(init);
       window.clearInterval(timer);
     };
-  }, [intervalMs]);
+  }, [intervalMs, resetKey]);
 }

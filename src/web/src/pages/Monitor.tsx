@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../api";
 import { useAuth } from "../useAuth";
+import { usePolling } from "../hooks/usePolling";
 import KpiCard from "../components/KpiCard";
 import { formatRelativeTime } from "../reltime";
 import type { AdminRelayDTO, AdminSessionDTO } from "../types";
@@ -147,19 +148,7 @@ export default function Monitor() {
     [isAdmin],
   );
 
-  useEffect(() => {
-    const ac = new AbortController();
-    const tick = () => {
-      if (!ac.signal.aborted) void fetchAll({ signal: ac.signal, recordSample: true });
-    };
-    const init = window.setTimeout(tick, 0);
-    const t = window.setInterval(tick, REFRESH_MS);
-    return () => {
-      ac.abort();
-      window.clearTimeout(init);
-      window.clearInterval(t);
-    };
-  }, [fetchAll]);
+  usePolling((signal) => fetchAll({ signal, recordSample: true }), REFRESH_MS, isAdmin);
 
   async function setRelayStatus(relayId: string, status: RelayStatusTarget) {
     setRelayBusyId(relayId);
