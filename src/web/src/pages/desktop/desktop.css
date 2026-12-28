@@ -147,11 +147,17 @@
   min-width: 0;
   background: #07080a;
   overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .dt-canvas {
   max-width: 100%;
   max-height: 100%;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-user-drag: none;
 }
 
 .dt-canvas.dt-live {

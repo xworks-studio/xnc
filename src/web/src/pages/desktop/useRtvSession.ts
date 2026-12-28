@@ -89,7 +89,6 @@ export function useRtvSession({
 
   const selfSessionRef = useRef("");
   const sendCtrlRef = useRef<((obj: unknown) => void) | null>(null);
-  const pendingMoveRef = useRef<{ x: number; y: number } | null>(null);
   const retryRef = useRef(0);
   const repostRef = useRef(0);
   const prevStatsRef = useRef<HudCounterSnapshot | null>(null);
@@ -133,7 +132,6 @@ export function useRtvSession({
     let fbTimer: number | undefined;
     let retryTimer: number | undefined;
     let offlineGraceTimer: number | undefined;
-    let moveTimer: number | undefined;
     let raf = 0;
     let rafActive = false;
     let gotFrame = false;
@@ -167,7 +165,6 @@ export function useRtvSession({
       window.clearInterval(helloTimer);
       window.clearInterval(hbTimer);
       window.clearInterval(fbTimer);
-      window.clearInterval(moveTimer);
       window.clearTimeout(retryTimer);
       window.clearTimeout(offlineGraceTimer);
       stopRaf();
@@ -661,13 +658,6 @@ export function useRtvSession({
       setPhase("fatal");
     });
 
-    moveTimer = window.setInterval(() => {
-      if (inputAllowedRef.current && pendingMoveRef.current) {
-        sendCtrl({ type: "input", event: "mouse", kind: "move", ...pendingMoveRef.current });
-        pendingMoveRef.current = null;
-      }
-    }, 16);
-
     return cleanup;
   }, [nodeId, epoch, canvasRef, inputAllowedRef, inputOnRef, appendLog]);
 
@@ -688,7 +678,6 @@ export function useRtvSession({
     e2eMs,
     logLines,
     sendCtrlRef,
-    pendingMoveRef,
     appendLog,
     retryNow,
   };

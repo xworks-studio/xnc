@@ -158,7 +158,6 @@ export default function DesktopLive() {
   const input = useRtvInput({
     canvasRef,
     sendCtrlRef: session.sendCtrlRef,
-    pendingMoveRef: session.pendingMoveRef,
     inputAllowed,
     inputAllowedRef,
     keyboardPaused: keysMenuOpen || dlMenuOpen || pendingUploadFiles !== null,
@@ -707,14 +706,14 @@ export default function DesktopLive() {
         >
           <canvas
             ref={canvasRef}
+            draggable={false}
             className={session.phase === "live" ? "dt-canvas dt-live" : "dt-canvas"}
-            onMouseMove={input.onMouseMove}
-            onMouseDown={(e) => {
-              if (!inputAllowed) return;
-              e.preventDefault();
-              input.sendMouse("down", { button: e.button });
-            }}
-            onMouseUp={(e) => input.sendMouse("up", { button: e.button })}
+            onDragStart={(e) => e.preventDefault()}
+            onPointerDown={input.onPointerDown}
+            onPointerMove={input.onPointerMove}
+            onPointerUp={input.onPointerUp}
+            onPointerCancel={input.onPointerCancel}
+            onLostPointerCapture={input.onLostPointerCapture}
             onContextMenu={(e) => {
               if (inputAllowed) e.preventDefault();
             }}
