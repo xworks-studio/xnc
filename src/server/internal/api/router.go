@@ -241,10 +241,9 @@ func newRouterWithSession(st *db.Store, cfg config.Config, reg *registry.Registr
 		ur.Post("/{id}/revoke-sessions", h.adminRevokeUserSessions)
 	})
 
-	// RTV 中继观测面（admin-only：含拓扑与活跃会话 ID）。
+	// RTV 中继观测面（登录态可用：非 admin 仅返回脱敏中继池健康摘要，admin 返回完整拓扑含 hosts）。
 	r.Route("/api/rtv", func(tr chi.Router) {
 		tr.Use(auth.Middleware(cfg.JWTSecret, st))
-		tr.Use(auth.RequireAdmin)
 		tr.Get("/stats", h.rtvStats)
 	})
 

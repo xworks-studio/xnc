@@ -33,13 +33,34 @@ func TestSecurityRegressions(t *testing.T) {
 	viewerTok, err := auth.MakeTokenWithVersion(env.Cfg.JWTSecret, created.ID, 1, time.Hour)
 	require.NoError(t, err)
 
-	// 1. 非管理员访问 /api/rtv/stats 必须 403。
+	// 1. /api/rtv/stats 权限分级：未认证 401；非管理员 200 但脱敏（不含 hosts）；管理员 200 且含 hosts。
+	reqStatsNoAuth, _ := http.NewRequest("GET", env.srv.URL+"/api/rtv/stats", nil)
+	respStatsNoAuth, err := http.DefaultClient.Do(reqStatsNoAuth)
+	require.NoError(t, err)
+	_ = respStatsNoAuth.Body.Close()
+	require.Equal(t, 401, respStatsNoAuth.StatusCode)
+
 	reqStats, _ := http.NewRequest("GET", env.srv.URL+"/api/rtv/stats", nil)
 	reqStats.Header.Set("Authorization", "Bearer "+viewerTok)
 	respStats, err := http.DefaultClient.Do(reqStats)
 	require.NoError(t, err)
+	var viewerStats map[string]any
+	require.NoError(t, decodeJSON(respStats.Body, &viewerStats))
 	_ = respStats.Body.Close()
-	require.Equal(t, 403, respStats.StatusCode)
+	require.Equal(t, 200, respStats.StatusCode)
+	_, hasHostsViewer := viewerStats["hosts"]
+	require.False(t, hasHostsViewer, "non-admin /api/rtv/stats must redact hosts")
+
+	reqStatsAdmin, _ := http.NewRequest("GET", env.srv.URL+"/api/rtv/stats", nil)
+	reqStatsAdmin.Header.Set("Authorization", "Bearer "+env.AdminToken(t))
+	respStatsAdmin, err := http.DefaultClient.Do(reqStatsAdmin)
+	require.NoError(t, err)
+	var adminStats map[string]any
+	require.NoError(t, decodeJSON(respStatsAdmin.Body, &adminStats))
+	_ = respStatsAdmin.Body.Close()
+	require.Equal(t, 200, respStatsAdmin.StatusCode)
+	_, hasHostsAdmin := adminStats["hosts"]
+	require.True(t, hasHostsAdmin, "admin /api/rtv/stats must include hosts")
 
 	// 2. 禁用节点在 agent 重连与断连后必须保持 disabled。
 	nodeID := env.EnrollNode(t, "dis-host", "mach-dis-reg")
