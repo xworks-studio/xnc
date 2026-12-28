@@ -1,8 +1,9 @@
 import { useCallback, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
-import { api } from "../api";
+import { api, APIError } from "../api";
 import { useAuth } from "../useAuth";
 import { usePolling } from "../hooks/usePolling";
+import AdminForbidden from "../components/AdminForbidden";
 import KpiCard from "../components/KpiCard";
 import { formatRelativeTime } from "../reltime";
 import type { AdminRelayDTO, AdminSessionDTO } from "../types";
@@ -79,7 +80,7 @@ export default function Monitor() {
   const isAdmin = user?.is_admin === true;
 
   const [stats, setStats] = useState<RtvStats | null>(null);
-  const [failed, setFailed] = useState(false);
+  const [loadError, setLoadError] = useState<{ code?: string; message: string } | null>(null);
   const [history, setHistory] = useState<TelemetryPoint[]>([]);
   const [metric, setMetric] = useState<ChartMetric>("throughput");
 
@@ -111,7 +112,7 @@ export default function Monitor() {
       if (statsRes.status === "fulfilled") {
         const next = statsRes.value as RtvStats;
         setStats(next);
-        setFailed(false);
+        setLoadError(null);
         if (opts?.recordSample !== false) {
           const list = next.relays ?? [];
           const mbpsOut = list.reduce((acc, r) => acc + (r.stats?.mbpsOut ?? 0), 0);
@@ -122,7 +123,12 @@ export default function Monitor() {
           ]);
         }
       } else {
-        setFailed(true);
+        const err = statsRes.reason;
+        setLoadError(
+          err instanceof APIError
+            ? { code: err.code, message: err.message }
+            : { message: err instanceof Error ? err.message : "Failed to load RTV relay stats." },
+        );
       }
 
       if (!isAdmin) return;
@@ -216,11 +222,19 @@ export default function Monitor() {
     return { W, H, linePath, areaPath, lastPt };
   }, [history, metric]);
 
-  if (failed && !stats) {
+  if (loadError && !stats) {
+    if (loadError.code === "FORBIDDEN") {
+      return <AdminForbidden title="Monitor" />;
+    }
     return (
       <div className="page-stack">
         <h1>Monitor</h1>
-        <div className="empty">Failed to load RTV relay stats.</div>
+        <div className="card" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+          <span className="dim">{loadError.message || "Failed to load RTV relay stats."}</span>
+          <button type="button" className="small" onClick={() => void fetchAll({ recordSample: false })}>
+            Retry
+          </button>
+        </div>
       </div>
     );
   }
@@ -662,7 +676,7 @@ export default function Monitor() {
         </section>
       )}
 
-      {stats.enabled !== false && (
+      {isAdmin && stats.enabled !== false && (
         <section className="card flush">
           <div className="download-card-head" style={{ padding: "16px 18px 12px" }}>
             <h2>Embedded relay hosts (relay-0)</h2>

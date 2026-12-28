@@ -311,9 +311,37 @@ func hostOnly(host string) string {
 	return host
 }
 
-// rtvStats 管理端观测面（原 MVP /statsz 收权版本：JWT admin 组内挂载）。
-// relay-only 形态（内嵌关）只报 pool；embedded=false 显式标注。
-func (h *handlers) rtvStats(w http.ResponseWriter, _ *http.Request) {
+// rtvStats 中继观测面（登录态可访问；按角色分级返回）：
+//   - admin：完整快照（内嵌 hub 的 hosts/uptimeSec + 外置 relay pool 全量字段）；
+//   - 非 admin：仅脱敏聚合摘要（绝不返回 hosts 节点 ID 或内部 clockDriftMs/
+//     loadScore/liveSessions/lastBeat 字段）。
+func (h *handlers) rtvStats(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFrom(r.Context())
+	if !u.IsAdmin {
+		out := map[string]any{"enabled": h.rtv != nil}
+		if h.rtv != nil {
+			if up, ok := h.rtv.Hub.Snapshot()["uptimeSec"]; ok {
+				out["uptimeSec"] = up
+			}
+		}
+		if h.pool != nil {
+			raw := h.pool.Snapshot()
+			relays := make([]map[string]any, 0, len(raw))
+			for _, item := range raw {
+				relays = append(relays, map[string]any{
+					"id":         item["id"],
+					"region":     item["region"],
+					"status":     item["status"],
+					"online":     item["online"],
+					"probeFails": item["probeFails"],
+					"stats":      item["stats"],
+				})
+			}
+			out["relays"] = relays
+		}
+		respondJSON(w, http.StatusOK, out)
+		return
+	}
 	if h.rtv == nil {
 		out := map[string]any{"enabled": false}
 		if h.pool != nil {
