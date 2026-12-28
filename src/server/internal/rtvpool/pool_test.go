@@ -190,3 +190,117 @@ func TestManagerConcurrentAssignAndRetire(t *testing.T) {
 	require.False(t, hasMedia)
 	require.False(t, hasData)
 }
+
+func TestLoadNormBandwidthAndSessions(t *testing.T) {
+	mgr := New(nil, config.Config{}, slog.Default(), "deadbeef", nil, nil)
+	defer mgr.Stop()
+
+	now := time.Now()
+	// Relay A 会话低但出口带宽 90% 饱和；Relay B 会话更高但带宽充裕。
+	mgr.attach(&relayConn{
+		id: "rl-a", status: "active", region: "cn", maxSess: 100, maxMbps: 500, lastBeat: now,
+		stats: proto.RelayStats{Sessions: 10, MbpsOut: 450},
+		send:  func(proto.Message) error { return nil },
+	})
+	mgr.attach(&relayConn{
+		id: "rl-b", status: "active", region: "cn", maxSess: 100, maxMbps: 500, lastBeat: now,
+		stats: proto.RelayStats{Sessions: 30, MbpsOut: 50},
+		send:  func(proto.Message) error { return nil },
+	})
+
+	a, ok := mgr.Assign("node-bw")
+	require.True(t, ok)
+	require.Equal(t, "rl-b", a.RelayID, "must avoid bandwidth-saturated relay")
+
+	// 破平：相同会话占比下应选择带宽负载更低的 relay。
+	mgr2 := New(nil, config.Config{}, slog.Default(), "deadbeef", nil, nil)
+	defer mgr2.Stop()
+	mgr2.attach(&relayConn{
+		id: "rl-c", status: "active", region: "cn", maxSess: 100, maxMbps: 500, lastBeat: now,
+		stats: proto.RelayStats{Sessions: 20, MbpsOut: 200},
+		send:  func(proto.Message) error { return nil },
+	})
+	mgr2.attach(&relayConn{
+		id: "rl-d", status: "active", region: "cn", maxSess: 100, maxMbps: 500, lastBeat: now,
+		stats: proto.RelayStats{Sessions: 20, MbpsOut: 50},
+		send:  func(proto.Message) error { return nil },
+	})
+	a2, ok := mgr2.Assign("node-tie")
+	require.True(t, ok)
+	require.Equal(t, "rl-d", a2.RelayID)
+
+	snaps := mgr2.Snapshot()
+	require.Len(t, snaps, 2)
+	_, hasScore := snaps[0]["loadScore"]
+	require.True(t, hasScore, "snapshot must expose loadScore")
+}
+
+func TestAssignRegionAffinity(t *testing.T) {
+	mgr := New(nil, config.Config{}, slog.Default(), "deadbeef", nil, nil)
+	defer mgr.Stop()
+
+	now := time.Now()
+	hz := &relayConn{
+		id: "rl-hz", status: "active", region: "cn-hangzhou", maxSess: 100, maxMbps: 500, lastBeat: now,
+		stats: proto.RelayStats{Sessions: 30, MbpsOut: 100},
+		send:  func(proto.Message) error { return nil },
+	}
+	sg := &relayConn{
+		id: "rl-sg", status: "active", region: "ap-southeast", maxSess: 100, maxMbps: 500, lastBeat: now,
+		stats: proto.RelayStats{Sessions: 20, MbpsOut: 50},
+		send:  func(proto.Message) error { return nil },
+	}
+	mgr.attach(hz)
+	mgr.attach(sg)
+
+	// cn-hangzhou 负载 0.32 - 0.15 = 0.17 < ap-southeast 0.21，优先同区。
+	a1, ok := mgr.AssignPreferred("node-r1", "cn-hangzhou")
+	require.True(t, ok)
+	require.Equal(t, "rl-hz", a1.RelayID)
+
+	// 当同区达到 >=0.85 高压时停止加权，自动溢出至低负载异区。
+	mgr.mu.Lock()
+	hz.stats = proto.RelayStats{Sessions: 90, MbpsOut: 100}
+	mgr.mu.Unlock()
+	a2, ok := mgr.AssignPreferred("node-r2", "cn-hangzhou")
+	require.True(t, ok)
+	require.Equal(t, "rl-sg", a2.RelayID)
+}
+
+func TestAssignDataPreferredBandwidthAndSticky(t *testing.T) {
+	mgr := New(nil, config.Config{}, slog.Default(), "deadbeef", nil, nil)
+	defer mgr.Stop()
+
+	now := time.Now()
+	// 无 sdata 的低负载 relay 不得被数据面选中。
+	mgr.attach(&relayConn{
+		id: "rl-media-only", status: "active", region: "cn-hangzhou", maxSess: 100, maxMbps: 500, lastBeat: now,
+		endpoints: []proto.EndpointDesc{{Transport: "wt", Host: "1.1.1.1", Port: 443}},
+		stats:     proto.RelayStats{Sessions: 0, MbpsOut: 0},
+		send:      func(proto.Message) error { return nil },
+	})
+	mgr.attach(&relayConn{
+		id: "rl-sdata-busy", status: "active", region: "cn-hangzhou", maxSess: 100, maxMbps: 500, lastBeat: now,
+		endpoints: []proto.EndpointDesc{{Transport: "sdata", Host: "r1.xnc.app", Port: 443}},
+		stats:     proto.RelayStats{Sessions: 10, MbpsOut: 460},
+		send:      func(proto.Message) error { return nil },
+	})
+	mgr.attach(&relayConn{
+		id: "rl-sdata-ok", status: "active", region: "ap-southeast", maxSess: 100, maxMbps: 500, lastBeat: now,
+		endpoints: []proto.EndpointDesc{{Transport: "sdata", Host: "r2.xnc.app", Port: 443}},
+		stats:     proto.RelayStats{Sessions: 20, MbpsOut: 80},
+		send:      func(proto.Message) error { return nil },
+	})
+
+	ad, ok := mgr.AssignDataPreferred("node-d1", "cn-hangzhou")
+	require.True(t, ok)
+	require.Equal(t, "rl-sdata-ok", ad.RelayID)
+
+	// sticky 命中独立保留。
+	mgr.mu.Lock()
+	mgr.conns["rl-sdata-busy"].stats = proto.RelayStats{Sessions: 0, MbpsOut: 0}
+	mgr.mu.Unlock()
+	ad2, ok := mgr.AssignDataPreferred("node-d1", "cn-hangzhou")
+	require.True(t, ok)
+	require.Equal(t, "rl-sdata-ok", ad2.RelayID)
+}

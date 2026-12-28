@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -495,10 +496,15 @@ func (m *Manager) SessionGrant(relayID, node, sessionID, holder string) {
 
 // ---------------- 分配（node-sticky + 负载打分） ----------------
 
-// Assign 为节点选择中继：sticky 命中且仍合格 → 沿用（host 张票字节等值、
-// core 不换血的前提）；否则在合格集内挑负载最低者。空 = 池无合格者
-// （调用方回落 relay-0）。
+// Assign 为节点选择中继（无区域偏好）：委托 AssignPreferred。
 func (m *Manager) Assign(nodeID string) (Assignment, bool) {
+	return m.AssignPreferred(nodeID, "")
+}
+
+// AssignPreferred 为节点选择中继：sticky 命中且仍合格 → 沿用（host 张票
+// 字节等值、core 不换血的前提）；否则在合格集内挑有效评分（综合会话/带宽
+// 与区域亲和）最低者。空 = 池无合格者（调用方回落 relay-0）。
+func (m *Manager) AssignPreferred(nodeID, preferRegion string) (Assignment, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now()
@@ -518,22 +524,21 @@ func (m *Manager) Assign(nodeID string) (Assignment, bool) {
 			}
 		}
 	}
-	best := eligible[0]
-	bestLoad := best.loadNormLocked()
-	for _, c := range eligible[1:] {
-		if l := c.loadNormLocked(); l < bestLoad {
-			best, bestLoad = c, l
-		}
-	}
+	best := pickBestRelay(eligible, preferRegion)
 	m.sticky[nodeID] = best.id
 	return best.assignmentLocked(), true
 }
 
-// AssignData 为节点的会话数据面（exec/shell/file/tunnel，Stage B）选
+// AssignData 为节点的会话数据面选 relay（无区域偏好）：委托 AssignDataPreferred。
+func (m *Manager) AssignData(nodeID string) (Assignment, bool) {
+	return m.AssignDataPreferred(nodeID, "")
+}
+
+// AssignDataPreferred 为节点的会话数据面（exec/shell/file/tunnel，Stage B）选
 // relay：仅考虑宣告了 sdata 端点的合格 relay；粘性独立于媒体分配（媒体
 // 可用任意 relay，数据面必须有域名端点——两类可用集不同，混用会把 exec
 // 锁死在无 sdata 的 sticky 上）。空 = 无可用（主站旧路径）。
-func (m *Manager) AssignData(nodeID string) (Assignment, bool) {
+func (m *Manager) AssignDataPreferred(nodeID, preferRegion string) (Assignment, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now()
@@ -553,15 +558,20 @@ func (m *Manager) AssignData(nodeID string) (Assignment, bool) {
 			}
 		}
 	}
-	best := eligible[0]
-	bestLoad := best.loadNormLocked()
-	for _, c := range eligible[1:] {
-		if l := c.loadNormLocked(); l < bestLoad {
-			best, bestLoad = c, l
-		}
-	}
+	best := pickBestRelay(eligible, preferRegion)
 	m.dataSticky[nodeID] = best.id
 	return best.assignmentLocked(), true
+}
+
+func pickBestRelay(eligible []*relayConn, preferRegion string) *relayConn {
+	best := eligible[0]
+	bestScore := best.effectiveScoreLocked(preferRegion)
+	for _, c := range eligible[1:] {
+		if s := c.effectiveScoreLocked(preferRegion); s < bestScore {
+			best, bestScore = c, s
+		}
+	}
+	return best
 }
 
 // hasSdata 端点表含可用的会话数据端点。
@@ -592,14 +602,46 @@ func (c *relayConn) eligibleLocked(now time.Time) bool {
 	return now.Sub(c.lastBeat) < heartbeatWait
 }
 
-// loadNormLocked 负载归一化：容量声明缺省（0）= 不参与容量维度（0 负载）。
-// 打分口径 = sessions/maxSessions（spec §6：mbpsOut 为二级维度，stats
-// 上报稳定后再启用）。
+// loadNormLocked 多维负载归一化：同时考量 sessions/maxSessions 与
+// mbpsOut/maxMbpsOut；二者均声明时取瓶颈维度为主导 + 0.1*次维度平滑破平
+// （防止高码率桌面打满出口带宽却因会话数偏低仍被选中）。均未声明返回 0。
 func (c *relayConn) loadNormLocked() float64 {
-	if c.maxSess > 0 {
-		return float64(c.stats.Sessions) / float64(c.maxSess)
+	var sessRatio, mbpsRatio float64
+	hasSess := c.maxSess > 0
+	if hasSess {
+		sessRatio = float64(c.stats.Sessions) / float64(c.maxSess)
+	}
+	hasMbps := c.maxMbps > 0
+	if hasMbps {
+		mbpsRatio = c.stats.MbpsOut / float64(c.maxMbps)
+	}
+	if hasSess && hasMbps {
+		hi, lo := sessRatio, mbpsRatio
+		if lo > hi {
+			hi, lo = lo, hi
+		}
+		return hi + 0.1*lo
+	}
+	if hasSess {
+		return sessRatio
+	}
+	if hasMbps {
+		return mbpsRatio
 	}
 	return 0
+}
+
+// effectiveScoreLocked 在负载分基础上叠加区域亲和加权：同区域且未接近
+// 饱和（<0.85）时给予 -0.15 优先分，避免跨区绕行同时在高压时自动溢出。
+func (c *relayConn) effectiveScoreLocked(preferRegion string) float64 {
+	base := c.loadNormLocked()
+	if preferRegion != "" && strings.EqualFold(c.region, preferRegion) && base < 0.85 {
+		if base <= 0.15 {
+			return 0
+		}
+		return base - 0.15
+	}
+	return base
 }
 
 // ---------------- 健康探测 ----------------
@@ -668,6 +710,7 @@ func (m *Manager) Snapshot() []map[string]any {
 			"id": c.id, "region": c.region, "status": c.status, "online": true,
 			"probeFails":   c.probeFails,
 			"clockDriftMs": c.drift.Milliseconds(),
+			"loadScore":    c.loadNormLocked(),
 			"stats":        c.stats,
 			"liveSessions": c.liveSess,
 			"lastBeat":     c.lastBeat.Format(time.RFC3339),

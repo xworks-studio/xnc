@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"strconv"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -52,6 +53,32 @@ func (h *handlers) listNodes(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, h.nodeDTO(n.ID.String(), n.Name, n.ClusterName, n.Hostname,
 			n.OsVersion, n.AgentVersion, n.ShellType, status, n.Platform, tsOrNull(n.LastSeenAt)))
+	}
+	total := len(out)
+	w.Header().Set("X-Total-Count", strconv.Itoa(total))
+
+	const maxNodeListLimit = 500
+	offset := 0
+	if raw := r.URL.Query().Get("offset"); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			offset = v
+		}
+	}
+	limit := 0
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			if v > maxNodeListLimit {
+				v = maxNodeListLimit
+			}
+			limit = v
+		}
+	}
+	if offset >= total {
+		out = []map[string]any{}
+	} else if limit > 0 && offset+limit < total {
+		out = out[offset : offset+limit]
+	} else if offset > 0 {
+		out = out[offset:]
 	}
 	respondJSON(w, 200, out)
 }
