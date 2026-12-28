@@ -541,17 +541,19 @@ export default function Nodes() {
               )}
             </>
           ) : (
-            <div className="manage-card-row">
-              <span className="dim">Cluster owner role required to manage this node.</span>
-            </div>
+            !isAdmin && (
+              <div className="manage-card-row">
+                <span className="dim">Cluster owner role required to manage this node.</span>
+              </div>
+            )
           )}
 
-          {isAdmin && (
+          {(manageOwner || isAdmin) && (
             <div className="manage-danger">
               <div className="manage-line">
                 <div>
                   <div style={{ color: "var(--status-danger)", fontWeight: 500 }}>
-                    Delete node (admin only)
+                    Delete node
                   </div>
                   <div className="dim" style={{ fontSize: 12 }}>
                     Removes machine registration permanently.

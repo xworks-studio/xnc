@@ -12,11 +12,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestAdminDeleteNode：管理端 DELETE /api/nodes/{id}（admin-only，与
-// adminDeleteRelease 同款 isAdminUser 判定）：删除节点行（复用 WS NODE_DELETE
-// 的 DeleteNode 落库）+ 审计 node_delete {userId, nodeId} + 逐出在线控制连接
-// （registry 移除 + Cancel，被逐连接读到关闭）；非 admin（cluster 成员但非
-// owner）403；未认证 401；未知/非法 id 404；重复删除 404（行已不存在）。
+// TestAdminDeleteNode：平台 admin 调用 DELETE /api/nodes/{id}（即使非该 cluster
+// 成员亦可兜底清理）：删除节点行（复用 WS NODE_DELETE 的 DeleteNode 落库）+
+// 审计 node_delete {userId, nodeId} + 逐出在线控制连接（registry 移除 + Cancel）；
+// 同 cluster 的非 owner（viewer）403；未认证 401；未知/非法 id 404；重复删除 404。
 func TestAdminDeleteNode(t *testing.T) {
 	env := NewTestEnv(t)
 	srv := httptest.NewServer(env.Router)
@@ -72,4 +71,79 @@ func TestAdminDeleteNode(t *testing.T) {
 	// 8. 重复删除 → 404（行已不存在；管理端删除不按幂等成功处理——与 WS
 	// NODE_DELETE 的幂等语义不同，HTTP 侧 404 更利于排障）
 	assert.Equal(t, 404, del(admin, nodeID).StatusCode)
+}
+
+// TestClusterOwnerDeleteNode：验证 cluster owner 可删除本 cluster 的机器
+// （含 disabled 状态）并驱逐在线连接、写审计；其他 cluster 的 owner 非成员
+// 返回 404（不泄漏存在性）；本 cluster 的 operator/viewer 返回 403；平台 admin
+// 仍可跨 cluster 兜底删除。
+func TestClusterOwnerDeleteNode(t *testing.T) {
+	env := NewTestEnv(t)
+	srv := httptest.NewServer(env.Router)
+	defer srv.Close()
+	admin := env.AdminToken(t)
+
+	del := func(token, id string) *http.Response {
+		t.Helper()
+		return doJSON(t, srv.URL, "DELETE", "/api/nodes/"+id, token, "")
+	}
+
+	ownerAID, ownerATok := createUserViaAPI(t, srv.URL, admin, "ownera-del@t.local", "OwnerA")
+	_, ownerBTok := createUserViaAPI(t, srv.URL, admin, "ownerb-del@t.local", "OwnerB")
+	opAID, opATok := createUserViaAPI(t, srv.URL, admin, "opa-del@t.local", "OpA")
+	viewAID, viewATok := createUserViaAPI(t, srv.URL, admin, "viewa-del@t.local", "ViewA")
+
+	teamA := createOwnedCluster(t, srv, ownerATok, "team-a-del")
+	teamB := createOwnedCluster(t, srv, ownerBTok, "team-b-del")
+
+	require.Equal(t, 201, doJSON(t, srv.URL, "POST", "/api/clusters/"+teamA+"/members",
+		ownerATok, `{"user_id":"`+opAID+`","role":"operator"}`).StatusCode)
+	require.Equal(t, 201, doJSON(t, srv.URL, "POST", "/api/clusters/"+teamA+"/members",
+		ownerATok, `{"user_id":"`+viewAID+`","role":"viewer"}`).StatusCode)
+
+	nodeA1, privA1 := enrollMachineWithKey(t, srv, ownerATok, teamA, "TEAM-A-1", "mid-teama-1")
+	env.nodes[nodeA1] = privA1
+	live := dialControl(t, env, nodeA1)
+
+	// 1. 其他 cluster owner 非 team-a 成员 → 404（不泄漏存在性），节点仍在
+	assert.Equal(t, 404, del(ownerBTok, nodeA1).StatusCode)
+	// 2. 同 cluster operator / viewer → 403，节点仍在
+	assert.Equal(t, 403, del(opATok, nodeA1).StatusCode)
+	assert.Equal(t, 403, del(viewATok, nodeA1).StatusCode)
+	_, err := env.Store.Q().GetNodeByID(context.Background(), mustUUID(nodeA1))
+	require.NoError(t, err, "node must still exist after rejected deletes")
+
+	// 3. team-a owner（非平台 admin）删除在线节点 → 200，行删 + 审计 + 连接被逐出
+	require.Equal(t, 200, del(ownerATok, nodeA1).StatusCode)
+	_, err = env.Store.Q().GetNodeByID(context.Background(), mustUUID(nodeA1))
+	require.Error(t, err, "node row must be deleted by cluster owner")
+
+	var action, actor, clusterID string
+	require.NoError(t, env.Store.Pool().QueryRow(t.Context(),
+		`SELECT action, user_id::text, cluster_id::text FROM audit_logs
+		 WHERE node_id=$1 AND action='node_delete'`, mustUUID(nodeA1)).Scan(&action, &actor, &clusterID))
+	assert.Equal(t, "node_delete", action)
+	assert.Equal(t, ownerAID, actor)
+	assert.Equal(t, teamA, clusterID)
+
+	require.Eventually(t, func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		_, _, err := live.Read(ctx)
+		return err != nil
+	}, 5*time.Second, 100*time.Millisecond, "live control connection must be closed after owner delete")
+	assert.Nil(t, env.reg.Get(nodeA1), "registry entry must be removed")
+
+	// 4. disabled 节点仍可被本 cluster owner 删除 → 200
+	nodeA2 := enrollMachine(t, srv, ownerATok, teamA, "TEAM-A-2", "mid-teama-2")
+	require.Equal(t, 204, doJSON(t, srv.URL, "POST", "/api/nodes/"+nodeA2+"/disable", ownerATok, "").StatusCode)
+	require.Equal(t, 200, del(ownerATok, nodeA2).StatusCode)
+	_, err = env.Store.Q().GetNodeByID(context.Background(), mustUUID(nodeA2))
+	require.Error(t, err, "disabled node must be deletable by cluster owner")
+
+	// 5. 平台 admin 非 team-b 成员仍可兜底删除 → 200
+	nodeB1 := enrollMachine(t, srv, ownerBTok, teamB, "TEAM-B-1", "mid-teamb-1")
+	require.Equal(t, 200, del(admin, nodeB1).StatusCode)
+	_, err = env.Store.Q().GetNodeByID(context.Background(), mustUUID(nodeB1))
+	require.Error(t, err, "node must be deletable by platform admin")
 }

@@ -33,7 +33,7 @@ func (n nodeDTO) lastSeen() string {
 func newNodeCmd() *cobra.Command {
 	cmd := &cobra.Command{Use: "node", Short: "Node operations"}
 	cmd.AddCommand(newNodeListCmd(), newNodeShowCmd(), newNodeDisableCmd(),
-		newNodeEnableCmd(), newNodeMoveCmd())
+		newNodeEnableCmd(), newNodeMoveCmd(), newNodeDeleteCmd())
 	return cmd
 }
 

@@ -87,30 +87,35 @@ func (h *handlers) deleteCluster(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// adminDeleteNode 处理 DELETE /api/nodes/{id}：admin-only（isAdminUser，与
-// adminDeleteRelease 同款判定）硬删除节点行——管理端清理残留注册项（跨
-// cluster machineId 冲突须先删后注册的出口）。controller 评审确认采用平台级
-// admin 谓词而非 deleteCluster 的 per-cluster owner：跨 cluster/无 owner 的
-// 孤儿节点只有平台 admin 能清理。落库复用 WS NODE_DELETE 的
-// DeleteNode；节点在线则逐出其控制连接（evictNodeConn：registry 移除 +
-// Cancel）；审计 node_delete {userId, nodeId}。非 admin 403；未知/非法 id
-// 404；成功 200（空 body）。
-func (h *handlers) adminDeleteNode(w http.ResponseWriter, r *http.Request) {
-	u := auth.UserFrom(r.Context())
-	if !u.IsAdmin {
-		respondError(w, proto.Err(403, proto.CodeForbidden, "admin required"))
-		return
-	}
+// deleteNode 处理 DELETE /api/nodes/{id}：节点所属 cluster 的 owner（忽略
+// disabled 状态）或平台 admin 硬删除节点行——清理残留/废弃注册项（跨 cluster
+// machineId 冲突须先删后注册的出口）。平台 admin 保留全局兜底权限，可清理
+// 其非成员 cluster 下的孤儿节点。落库复用 WS NODE_DELETE 的 DeleteNode；
+// 节点在线则逐出其控制连接（evictNodeConn：registry 移除 + Cancel）；
+// 审计 node_delete {name}。非成员（非 admin）或未知/非法 id → 404；
+// 成员但角色不足（viewer/operator）→ 403；成功 200（空 body）。
+func (h *handlers) deleteNode(w http.ResponseWriter, r *http.Request) {
 	nodeID, err := uuid.Parse(chi.URLParam(r, "id"))
 	if err != nil {
 		respondError(w, proto.Err(404, proto.CodeNodeNotFound, "node not found"))
 		return
 	}
-	// 先查后删：审计需要 cluster 维度与节点名，行删除后不可再取。
-	node, err := h.st.Q().GetNodeByID(r.Context(), nodeID)
-	if err != nil {
-		respondError(w, proto.Err(404, proto.CodeNodeNotFound, "node not found"))
-		return
+	u := auth.UserFrom(r.Context())
+	var node sqlc.Node
+	if u.IsAdmin {
+		// 平台管理员绕过成员校验：允许清理跨 cluster/无 owner 的孤儿节点。
+		n, err := h.st.Q().GetNodeByID(r.Context(), nodeID)
+		if err != nil {
+			respondError(w, proto.Err(404, proto.CodeNodeNotFound, "node not found"))
+			return
+		}
+		node = n
+	} else {
+		n, ok := h.requireMinRoleIgnoreDisabled(w, r, nodeID, "owner")
+		if !ok {
+			return
+		}
+		node = *n
 	}
 	if _, err := h.st.Q().DeleteNode(r.Context(), node.ID); err != nil {
 		respondError(w, proto.Err(500, proto.CodeInternal, "delete node"))
