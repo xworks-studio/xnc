@@ -17,6 +17,7 @@ const MAX_TS_META = 128;
 let transportReliable = false;
 let decoder = null;
 let decoderConfigured = false;
+let lastCfgKey = '';
 let waitingIdr = true;
 let lossSentPending = false;
 let consecutiveDrops = 0;
@@ -107,6 +108,7 @@ self.onmessage = (ev) => {
       transportReliable = m.reliable === true;
       break;
     case 'reset':
+      lastCfgKey = '';
       pending.clear();
       stopGcTimer();
       decodeQueue.length = 0;
@@ -253,6 +255,24 @@ function emitFrame(f, blocksSorted) {
 }
 
 function setupDecoder(cfg) {
+  const cfgKey = cfg ? `${cfg.width}x${cfg.height}:${cfg.encoder}` : '';
+  // 同分辨率同编码器热路径（如桌面切换/host 重启后重发 config）：复用已配置解码器，
+  // 避免 close+isConfigSupported+重建导致的帧停顿。
+  if (cfg && decoder && decoder.state === 'configured' && cfgKey === lastCfgKey) {
+    pending.clear();
+    stopGcTimer();
+    tsMeta.clear();
+    waitingIdr = true;
+    lossSentPending = false;
+    consecutiveDrops = 0;
+    lastDecodedFrameIndex = -1;
+    self.postMessage({
+      type: 'status',
+      msg: `config: ${cfg.width}x${cfg.height}@${cfg.fps} enc=${cfg.encoder}${cfg.encoderHw ? '(hw)' : ''} fec=${cfg.fecPercentage}% (reused)`,
+    });
+    return;
+  }
+  lastCfgKey = cfgKey;
   initGen++;
   initPromise = null;
   decodeQueue.length = 0;
@@ -332,6 +352,7 @@ async function initDecoder(codec, gen, triggerFrame) {
       self.postMessage({ type: 'decoderError', error: String(e) });
       try { decoder?.close(); } catch {}
       decoder = null;
+      lastCfgKey = '';
       tsMeta.clear();
       waitingIdr = true;
       reportLoss({ frameIndex: lastDecodedFrameIndex >= 0 ? lastDecodedFrameIndex : triggerFrame.frameIndex }, 'decoder');
@@ -364,6 +385,7 @@ function feedDecoder(f, data) {
     self.postMessage({ type: 'decoderError', error: String(e) });
     try { decoder?.close(); } catch {}
     decoder = null;
+    lastCfgKey = '';
     tsMeta.clear();
     waitingIdr = true;
     reportLoss(f, 'decoder');

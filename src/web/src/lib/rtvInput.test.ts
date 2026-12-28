@@ -136,7 +136,7 @@ describe("classifyKeyDown", () => {
     ).toEqual({ kind: "code", code: "MetaLeft" });
   });
 
-  it("non-printable keys → code", () => {
+  it("non-printable keys and Space → code", () => {
     expect(classifyKeyDown({ ...base, key: "Enter", code: "Enter" })).toEqual({
       kind: "code",
       code: "Enter",
@@ -144,6 +144,10 @@ describe("classifyKeyDown", () => {
     expect(classifyKeyDown({ ...base, key: "ArrowLeft", code: "ArrowLeft" })).toEqual(
       { kind: "code", code: "ArrowLeft" },
     );
+    expect(classifyKeyDown({ ...base, key: " ", code: "Space" })).toEqual({
+      kind: "code",
+      code: "Space",
+    });
   });
 
   it("IME composing / Process / Dead → null", () => {
@@ -158,23 +162,23 @@ describe("classifyKeyDown", () => {
 describe("isPasteCombo / isTextPathKey", () => {
   const base = { ctrlKey: false, altKey: false, metaKey: false };
 
-  it("Ctrl+V and Cmd+V are paste; Alt+V is not", () => {
-    expect(isPasteCombo({ ...base, key: "v", code: "KeyV", ctrlKey: true })).toBe(
-      true,
-    );
-    expect(isPasteCombo({ ...base, key: "v", code: "KeyV", metaKey: true })).toBe(
-      true,
-    );
-    expect(isPasteCombo({ ...base, key: "µ", code: "KeyV", ctrlKey: true, altKey: true })).toBe(
-      false,
-    );
-    expect(isPasteCombo({ ...base, key: "c", code: "KeyC", ctrlKey: true })).toBe(
-      false,
-    );
+  it("Ctrl+V is paste everywhere; Cmd+V only on macOS (Win+V forwards remotely)", () => {
+    expect(isPasteCombo({ ...base, key: "v", code: "KeyV", ctrlKey: true }, false)).toBe(true);
+    expect(isPasteCombo({ ...base, key: "v", code: "KeyV", metaKey: true }, false)).toBe(false);
+    expect(isPasteCombo({ ...base, key: "v", code: "KeyV", ctrlKey: true }, true)).toBe(true);
+    expect(isPasteCombo({ ...base, key: "v", code: "KeyV", metaKey: true }, true)).toBe(true);
+    expect(
+      isPasteCombo({ ...base, key: "µ", code: "KeyV", ctrlKey: true, altKey: true }, true),
+    ).toBe(false);
+    expect(
+      isPasteCombo({ ...base, key: "v", code: "KeyV", ctrlKey: true, altKey: true }, false),
+    ).toBe(false);
+    expect(isPasteCombo({ ...base, key: "c", code: "KeyC", ctrlKey: true }, false)).toBe(false);
   });
 
   it("text path detection matches classify", () => {
     expect(isTextPathKey({ ...base, key: "a", code: "KeyA" })).toBe(true);
+    expect(isTextPathKey({ ...base, key: " ", code: "Space" })).toBe(false);
     expect(
       isTextPathKey({ ...base, key: "a", code: "KeyA", ctrlKey: true }),
     ).toBe(false);

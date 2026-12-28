@@ -1,25 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { api } from "../../api";
-import { basenameOfPath, formatBytes, sha256Hex, toWsUrl } from "../../lib/sessionUtils";
-import type { SessionStartResponse } from "../../types";
-
-const FILE_CHUNK_SIZE = 64 * 1024;
-const FILE_MAX_BYTES = 256 * 1024 * 1024;
-const WS_HIGH_WATER = 4 * 1024 * 1024;
-const PROGRESS_MIN_INTERVAL_MS = 100;
-
-interface FileBeginPayload {
-  size?: number;
-}
-interface FileResultPayload {
-  bytes?: number;
-  sha256?: string;
-  ok?: boolean;
-}
-interface FileErrorPayload {
-  code?: string;
-  message?: string;
-}
+import { downloadFileFromNode, FILE_MAX_BYTES, uploadFileToNode } from "../../lib/fileTransfer";
+import { formatBytes } from "../../lib/sessionUtils";
 
 export default function FilesTab({
   nodeId,
@@ -36,24 +17,18 @@ export default function FilesTab({
   const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [uploadStatus, setUploadStatus] = useState<string | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
-  const uploadWsRef = useRef<WebSocket | null>(null);
   const uploadAcRef = useRef<AbortController | null>(null);
 
   const [downloadPath, setDownloadPath] = useState("");
   const [downloadBusy, setDownloadBusy] = useState(false);
   const [downloadStatus, setDownloadStatus] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
-  const downloadWsRef = useRef<WebSocket | null>(null);
   const downloadAcRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     return () => {
       uploadAcRef.current?.abort();
       downloadAcRef.current?.abort();
-      uploadWsRef.current?.close();
-      downloadWsRef.current?.close();
-      uploadWsRef.current = null;
-      downloadWsRef.current = null;
     };
   }, [nodeId]);
 
@@ -66,7 +41,6 @@ export default function FilesTab({
     }
 
     uploadAcRef.current?.abort();
-    uploadWsRef.current?.close();
     const ac = new AbortController();
     uploadAcRef.current = ac;
 
@@ -76,118 +50,29 @@ export default function FilesTab({
     setUploadStatus("Hashing file…");
 
     try {
-      const buf = await uploadFile.arrayBuffer();
-      if (ac.signal.aborted) return;
-      const sha256 = await sha256Hex(buf);
-      if (ac.signal.aborted) return;
-      setUploadStatus("Starting upload session…");
-      const res = await api<SessionStartResponse>(`/api/nodes/${nodeId}/files/upload`, {
-        method: "POST",
-        body: JSON.stringify({
-          path: uploadPath.trim(),
-          size: buf.byteLength,
-          sha256,
-        }),
+      const result = await uploadFileToNode({
+        nodeId,
+        file: uploadFile,
+        remotePath: uploadPath.trim(),
         signal: ac.signal,
+        onProgress: (p) => {
+          if (ac.signal.aborted) return;
+          setUploadPct(p.pct);
+          setUploadStatus(p.status);
+        },
       });
       if (ac.signal.aborted) return;
-
-      const ws = new WebSocket(toWsUrl(res.websocketUrl));
-      ws.binaryType = "arraybuffer";
-      uploadWsRef.current = ws;
-      let done = false;
-
-      ws.onopen = () => {
-        void (async () => {
-          const view = new Uint8Array(buf);
-          let sent = 0;
-          let lastPct = -1;
-          let lastTs = 0;
-          while (sent < view.byteLength) {
-            if (ac.signal.aborted || ws.readyState !== WebSocket.OPEN) return;
-            while (ws.bufferedAmount > WS_HIGH_WATER) {
-              if (ac.signal.aborted || ws.readyState !== WebSocket.OPEN) return;
-              await new Promise((r) => window.setTimeout(r, 20));
-            }
-            const end = Math.min(sent + FILE_CHUNK_SIZE, view.byteLength);
-            ws.send(view.subarray(sent, end));
-            sent = end;
-            const pct = Math.round((sent / view.byteLength) * 100);
-            const now = performance.now();
-            if (sent === view.byteLength || pct >= lastPct + 1 || now - lastTs >= PROGRESS_MIN_INTERVAL_MS) {
-              lastPct = pct;
-              lastTs = now;
-              setUploadPct(pct);
-              setUploadStatus(
-                `Uploading… ${pct}% (${formatBytes(sent)} / ${formatBytes(view.byteLength)})`,
-              );
-            }
-          }
-          if (!ac.signal.aborted && ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: "FILE_EOF" }));
-            setUploadStatus("Verifying checksum on node…");
-          }
-        })();
-      };
-
-      ws.onmessage = (ev: MessageEvent) => {
-        if (ac.signal.aborted || typeof ev.data !== "string") return;
-        let frame: { type?: string; payload?: Record<string, unknown> };
-        try {
-          frame = JSON.parse(ev.data) as { type?: string; payload?: Record<string, unknown> };
-        } catch {
-          return;
-        }
-        if (frame.type === "FILE_RESULT") {
-          done = true;
-          const p = (frame.payload ?? {}) as unknown as FileResultPayload;
-          if (p.ok === false) {
-            setUploadError("Upload verification failed (checksum mismatch)");
-            setUploadStatus(null);
-            setUploadPct(null);
-          } else {
-            const shortSha = (p.sha256 ?? sha256).slice(0, 12);
-            setUploadPct(100);
-            setUploadStatus(
-              `Uploaded ${formatBytes(p.bytes ?? buf.byteLength)} (sha256 ${shortSha}…)`,
-            );
-          }
-          setUploadBusy(false);
-          ws.close();
-        } else if (frame.type === "FILE_ERROR" || frame.type === "ERROR") {
-          done = true;
-          const p = (frame.payload ?? {}) as unknown as FileErrorPayload;
-          const msg = p.message ? `${p.code ?? "ERROR"}: ${p.message}` : (p.code ?? "upload failed");
-          setUploadError(msg);
-          setUploadStatus(null);
-          setUploadPct(null);
-          setUploadBusy(false);
-          ws.close();
-        }
-      };
-
-      ws.onerror = () => {
-        if (!done && !ac.signal.aborted) {
-          setUploadError("Upload WebSocket error");
-          setUploadStatus(null);
-        }
-      };
-
-      ws.onclose = () => {
-        if (uploadWsRef.current === ws) uploadWsRef.current = null;
-        if (ac.signal.aborted) return;
-        if (!done) {
-          setUploadError((prev) => prev ?? "Upload connection closed unexpectedly");
-          setUploadStatus(null);
-        }
-        setUploadBusy(false);
-      };
+      const shortSha = result.sha256.slice(0, 12);
+      setUploadPct(100);
+      setUploadStatus(`Uploaded ${formatBytes(result.bytes)} (sha256 ${shortSha}…)`);
     } catch (err) {
       if (ac.signal.aborted) return;
-      setUploadBusy(false);
       setUploadStatus(null);
       setUploadPct(null);
       setUploadError(err instanceof Error ? err.message : "upload failed");
+    } finally {
+      if (uploadAcRef.current === ac) uploadAcRef.current = null;
+      if (!ac.signal.aborted) setUploadBusy(false);
     }
   }
 
@@ -197,7 +82,6 @@ export default function FilesTab({
     if (!nodeId || !targetPath || downloadBusy) return;
 
     downloadAcRef.current?.abort();
-    downloadWsRef.current?.close();
     const ac = new AbortController();
     downloadAcRef.current = ac;
 
@@ -206,115 +90,25 @@ export default function FilesTab({
     setDownloadStatus("Starting download session…");
 
     try {
-      const res = await api<SessionStartResponse>(`/api/nodes/${nodeId}/files/download`, {
-        method: "POST",
-        body: JSON.stringify({ path: targetPath }),
+      const result = await downloadFileFromNode({
+        nodeId,
+        remotePath: targetPath,
         signal: ac.signal,
+        onProgress: (p) => {
+          if (ac.signal.aborted) return;
+          setDownloadStatus(p.status);
+        },
       });
       if (ac.signal.aborted) return;
-
-      const ws = new WebSocket(toWsUrl(res.websocketUrl));
-      ws.binaryType = "arraybuffer";
-      downloadWsRef.current = ws;
-
-      const chunks: ArrayBuffer[] = [];
-      let received = 0;
-      let expectedSize = 0;
-      let lastPct = -1;
-      let lastTs = 0;
-      let done = false;
-
-      ws.onmessage = (ev: MessageEvent) => {
-        if (ac.signal.aborted) return;
-        if (typeof ev.data === "string") {
-          let frame: { type?: string; payload?: Record<string, unknown> };
-          try {
-            frame = JSON.parse(ev.data) as { type?: string; payload?: Record<string, unknown> };
-          } catch {
-            return;
-          }
-          if (frame.type === "FILE_BEGIN") {
-            const p = (frame.payload ?? {}) as unknown as FileBeginPayload;
-            expectedSize = typeof p.size === "number" ? p.size : 0;
-            setDownloadStatus(
-              expectedSize > 0
-                ? `Downloading… 0% (0 B / ${formatBytes(expectedSize)})`
-                : "Downloading…",
-            );
-          } else if (frame.type === "FILE_RESULT") {
-            done = true;
-            const p = (frame.payload ?? {}) as unknown as FileResultPayload;
-            if (p.ok === false) {
-              setDownloadError("Download failed checksum verification");
-              setDownloadStatus(null);
-            } else {
-              const blob = new Blob(chunks, { type: "application/octet-stream" });
-              const url = URL.createObjectURL(blob);
-              const a = document.createElement("a");
-              a.href = url;
-              a.download = basenameOfPath(targetPath);
-              document.body.appendChild(a);
-              a.click();
-              a.remove();
-              window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-              const shortSha = p.sha256 ? ` · sha256 ${p.sha256.slice(0, 12)}…` : "";
-              setDownloadStatus(`Downloaded ${formatBytes(p.bytes ?? received)}${shortSha}`);
-            }
-            setDownloadBusy(false);
-            ws.close();
-          } else if (frame.type === "FILE_ERROR" || frame.type === "ERROR") {
-            done = true;
-            const p = (frame.payload ?? {}) as unknown as FileErrorPayload;
-            const msg = p.message
-              ? `${p.code ?? "ERROR"}: ${p.message}`
-              : (p.code ?? "download failed");
-            setDownloadError(msg);
-            setDownloadStatus(null);
-            setDownloadBusy(false);
-            ws.close();
-          }
-        } else {
-          const ab = ev.data as ArrayBuffer;
-          chunks.push(ab);
-          received += ab.byteLength;
-          const now = performance.now();
-          if (expectedSize > 0) {
-            const pct = Math.min(100, Math.round((received / expectedSize) * 100));
-            if (received >= expectedSize || pct >= lastPct + 1 || now - lastTs >= PROGRESS_MIN_INTERVAL_MS) {
-              lastPct = pct;
-              lastTs = now;
-              setDownloadStatus(
-                `Downloading… ${pct}% (${formatBytes(received)} / ${formatBytes(expectedSize)})`,
-              );
-            }
-          } else if (now - lastTs >= PROGRESS_MIN_INTERVAL_MS) {
-            lastTs = now;
-            setDownloadStatus(`Downloading… ${formatBytes(received)}`);
-          }
-        }
-      };
-
-      ws.onerror = () => {
-        if (!done && !ac.signal.aborted) {
-          setDownloadError("Download WebSocket error");
-          setDownloadStatus(null);
-        }
-      };
-
-      ws.onclose = () => {
-        if (downloadWsRef.current === ws) downloadWsRef.current = null;
-        if (ac.signal.aborted) return;
-        if (!done) {
-          setDownloadError((prev) => prev ?? "Download connection closed unexpectedly");
-          setDownloadStatus(null);
-        }
-        setDownloadBusy(false);
-      };
+      const shortSha = result.sha256 ? ` · sha256 ${result.sha256.slice(0, 12)}…` : "";
+      setDownloadStatus(`Downloaded ${formatBytes(result.bytes)}${shortSha}`);
     } catch (err) {
       if (ac.signal.aborted) return;
-      setDownloadBusy(false);
       setDownloadStatus(null);
       setDownloadError(err instanceof Error ? err.message : "download failed");
+    } finally {
+      if (downloadAcRef.current === ac) downloadAcRef.current = null;
+      if (!ac.signal.aborted) setDownloadBusy(false);
     }
   }
 

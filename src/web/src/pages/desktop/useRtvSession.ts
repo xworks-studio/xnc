@@ -37,6 +37,8 @@ const MAX_RETRIES = 8;
 const REPOST_ROUNDS = 3;
 const REPOST_THROTTLE_MS = 10_000;
 const SMOOTH_WIN = 9;
+// 会话切换（如登录→用户桌面）时 host 会在数百毫秒内重启，短暂保留末帧避免闪烁离线遮罩。
+const HOST_OFFLINE_GRACE_MS = 800;
 
 function minOf(nums: number[]): number {
   return nums.reduce((m, v) => Math.min(m, v), Infinity);
@@ -87,7 +89,6 @@ export function useRtvSession({
 
   const selfSessionRef = useRef("");
   const sendCtrlRef = useRef<((obj: unknown) => void) | null>(null);
-  const pendingMoveRef = useRef<{ x: number; y: number } | null>(null);
   const retryRef = useRef(0);
   const repostRef = useRef(0);
   const prevStatsRef = useRef<HudCounterSnapshot | null>(null);
@@ -130,7 +131,7 @@ export function useRtvSession({
     let hbTimer: number | undefined;
     let fbTimer: number | undefined;
     let retryTimer: number | undefined;
-    let moveTimer: number | undefined;
+    let offlineGraceTimer: number | undefined;
     let raf = 0;
     let rafActive = false;
     let gotFrame = false;
@@ -164,8 +165,8 @@ export function useRtvSession({
       window.clearInterval(helloTimer);
       window.clearInterval(hbTimer);
       window.clearInterval(fbTimer);
-      window.clearInterval(moveTimer);
       window.clearTimeout(retryTimer);
+      window.clearTimeout(offlineGraceTimer);
       stopRaf();
       worker?.terminate();
       worker = null;
@@ -245,12 +246,17 @@ export function useRtvSession({
       if (cancelled) return;
       switch (v.type) {
         case "config":
+          window.clearTimeout(offlineGraceTimer);
           config = v as unknown as HostConfig;
           setCodecInfo(
             `H.264 ${config.width}×${config.height}@${config.fps} · ${config.encoder}${config.encoderHw ? " HW" : ""} · FEC ${config.fecPercentage}%`,
           );
           worker?.postMessage({ type: "config", ...v });
-          if (canvasRef.current) {
+          // 仅在尺寸真正变化时重置 canvas 宽高，避免同分辨率重发 config 清屏闪烁黑帧
+          if (
+            canvasRef.current &&
+            (canvasRef.current.width !== config.width || canvasRef.current.height !== config.height)
+          ) {
             canvasRef.current.width = config.width;
             canvasRef.current.height = config.height;
           }
@@ -284,7 +290,15 @@ export function useRtvSession({
           break;
         case "hostOffline":
           config = null;
-          setPhase("hostOffline");
+          window.clearTimeout(offlineGraceTimer);
+          if (gotFrame) {
+            // 已有画面时延迟显示离线遮罩，平滑覆盖登录/会话切换重启窗口
+            offlineGraceTimer = window.setTimeout(() => {
+              if (!cancelled && !config) setPhase("hostOffline");
+            }, HOST_OFFLINE_GRACE_MS);
+          } else {
+            setPhase("hostOffline");
+          }
           break;
         case "clipboard":
           onClipboardMsgRef.current(v, appendLog);
@@ -347,14 +361,13 @@ export function useRtvSession({
         const m = ev.data;
         switch (m.type) {
           case "decoded":
+            window.clearTimeout(offlineGraceTimer);
             queue.push(m);
             while (queue.length > MAX_QUEUE) {
               queue.shift()?.frame.close();
             }
-            if (!gotFrame) {
-              gotFrame = true;
-              setPhase("live");
-            }
+            gotFrame = true;
+            setPhase("live");
             scheduleRaf();
             break;
           case "frameLoss":
@@ -643,13 +656,6 @@ export function useRtvSession({
       setPhase("fatal");
     });
 
-    moveTimer = window.setInterval(() => {
-      if (inputAllowedRef.current && pendingMoveRef.current) {
-        sendCtrl({ type: "input", event: "mouse", kind: "move", ...pendingMoveRef.current });
-        pendingMoveRef.current = null;
-      }
-    }, 16);
-
     return cleanup;
   }, [nodeId, epoch, canvasRef, inputAllowedRef, inputOnRef, appendLog]);
 
@@ -670,7 +676,6 @@ export function useRtvSession({
     e2eMs,
     logLines,
     sendCtrlRef,
-    pendingMoveRef,
     appendLog,
     retryNow,
   };

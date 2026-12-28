@@ -20,6 +20,9 @@ namespace {
 struct CaptureHost {
   std::mutex mu;
   bool valid = false;
+  // 是否有活跃的采集会话意图（仅 StartCapture 置位，StopCapture/Shutdown 清零；
+  // 控制台会话切换时据此决定是否立即在新会话重拉起 xnc-host）。
+  bool want_active = false;
   DWORD pid = 0;
   HANDLE child = nullptr;
   uint32_t session = 0;
@@ -201,10 +204,16 @@ void DesktopRestartLoop(uint32_t spawn_epoch, uint32_t session,
     bool degraded = false;
     {
       std::lock_guard<std::mutex> lk(g_capture.mu);
+      if (!g_capture.want_active || g_desktop.restart_epoch != spawn_epoch) {
+        g_desktop.restart_pending = false;
+        return;
+      }
       idx = g_desktop.crash_index;
       degraded = g_desktop.degraded;
     }
-    delay = WorkerBackoffMs(idx);
+    // 会话切换引发的首轮重试（crash_index==0）使用 150ms 快速重试，
+    // 保留 WorkerBackoffMs(0)==1000 的既有纯函数契约。
+    delay = (idx == 0) ? 150u : WorkerBackoffMs(idx);
     XNC_LOG_INFO("desktop restart in %lums (crash #%lu%s)",
                  static_cast<unsigned long>(delay),
                  static_cast<unsigned long>(idx), degraded ? " degraded" : "");
@@ -251,7 +260,8 @@ void DesktopRestartLoop(uint32_t spawn_epoch, uint32_t session,
       g_desktop.crash_index += 1;
       continue;
     }
-    if (g_desktop.restart_epoch != spawn_epoch || g_capture.valid) {
+    if (!g_capture.want_active || g_desktop.restart_epoch != spawn_epoch ||
+        g_capture.valid) {
       XNC_LOG_INFO("desktop restart superseded, killing fresh pid=%lu", r.pid);
       TerminateProcess(r.child, 1);
       CloseHandle(r.child);
@@ -311,6 +321,7 @@ Frame HandleStartCapture(const Frame& req, Watchdog* wd) {
                              active)) {
     case CaptureReuse::kReuse:
       if (g_capture.cfg == cfg) {
+        g_capture.want_active = true;
         XNC_LOG_INFO("start_capture: reuse pid=%lu gen=%u session=%u",
                      g_capture.pid, g_capture.gen, g_capture.session);
         return EncodeStartCaptureOk(req, g_capture.pid, g_capture.gen);
@@ -341,6 +352,7 @@ Frame HandleStartCapture(const Frame& req, Watchdog* wd) {
   }
 
   g_capture.valid = true;
+  g_capture.want_active = true;
   g_capture.pid = r.pid;
   g_capture.child = r.child;
   g_capture.session = wts;
@@ -357,6 +369,9 @@ Frame HandleStartCapture(const Frame& req, Watchdog* wd) {
 
 Frame HandleStopCapture(const Frame& req) {
   std::lock_guard<std::mutex> lk(g_capture.mu);
+  g_capture.want_active = false;
+  // 无论当前 child 是否仍有效都递增 epoch，取消在途的 DesktopRestartLoop。
+  g_desktop.restart_epoch += 1;
   if (g_capture.valid && g_capture.child != nullptr) {
     XNC_LOG_INFO("stop_capture: terminating pid=%lu (graceful drain = Slice3)",
                  g_capture.pid);
@@ -370,6 +385,8 @@ Frame HandleStopCapture(const Frame& req) {
 
 void ShutdownCaptureChild() {
   std::lock_guard<std::mutex> lk(g_capture.mu);
+  g_capture.want_active = false;
+  g_desktop.restart_epoch += 1;
   if (g_capture.valid && g_capture.child != nullptr) {
     XNC_LOG_INFO("shutdown: terminating capture child pid=%lu", g_capture.pid);
     TerminateCaptureChildLocked(g_capture.pid, g_capture.child);
@@ -386,14 +403,57 @@ CaptureReuse DecideCaptureReuse(bool child_valid, bool child_running,
 }
 
 void OnActiveConsoleSessionChanged(const WtsSessionChange& change) {
-  std::lock_guard<std::mutex> lk(g_capture.mu);
-  if (g_capture.valid && g_capture.child != nullptr) {
-    XNC_LOG_INFO(
-        "session_changed: terminating capture child pid=%lu (child "
-        "session=%u, console now %u); next start_capture respawns",
-        g_capture.pid, g_capture.session, change.to);
-    TerminateCaptureChildLocked(g_capture.pid, g_capture.child);
-    g_capture.valid = false;
+  uint32_t spawn_epoch = 0;
+  std::string retry_cfg;
+  bool arm_retry = false;
+  {
+    std::lock_guard<std::mutex> lk(g_capture.mu);
+    if (g_capture.valid && g_capture.child != nullptr) {
+      XNC_LOG_INFO(
+          "session_changed: terminating capture child pid=%lu (child "
+          "session=%u, console now %u)",
+          g_capture.pid, g_capture.session, change.to);
+      TerminateCaptureChildLocked(g_capture.pid, g_capture.child);
+      g_capture.valid = false;
+    }
+    if (g_capture.want_active && !g_capture.cfg.empty() &&
+        change.to != 0xFFFFFFFF) {
+      // 若旧子进程已提前退出（g_capture.valid==false），仍递增 epoch 使上一会话的重试线程失效。
+      g_desktop.restart_epoch += 1;
+      // 登录/切换用户后立即尝试在新会话拉起 xnc-host，消除等待下一轮 StartCapture 的空窗。
+      const CaptureSpawnResult r =
+          CurrentSpawnFn()(change.to, g_capture.cfg, g_wd, g_desktop.degraded);
+      if (r.ok) {
+        g_capture.valid = true;
+        g_capture.pid = r.pid;
+        g_capture.child = r.child;
+        g_capture.session = change.to;
+        g_capture.gen += 1;
+        g_desktop.last_spawn_ms = GetTickCount64();
+        g_desktop.crash_index = 0;
+        XNC_LOG_INFO(
+            "session_changed: respawned capture child pid=%lu gen=%u session=%u%s",
+            r.pid, g_capture.gen, change.to,
+            g_desktop.degraded ? " degraded" : "");
+        std::thread(WatchCaptureChild, r.child, r.pid, g_desktop.restart_epoch)
+            .detach();
+      } else {
+        XNC_LOG_ERROR("session_changed: immediate respawn failed code=%s, arming retry",
+                      r.err);
+        g_desktop.crash_index = 0;
+        if (!g_desktop.restart_pending) {
+          g_desktop.restart_pending = true;
+          spawn_epoch = g_desktop.restart_epoch;
+          retry_cfg = g_capture.cfg;
+          arm_retry = true;
+        }
+      }
+    }
+  }
+  if (arm_retry) {
+    std::thread(DesktopRestartLoop, spawn_epoch, change.to,
+                std::move(retry_cfg))
+        .detach();
   }
 }
 
