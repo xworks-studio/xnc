@@ -108,11 +108,13 @@
   border: 1px solid var(--border-default);
   color: var(--text-primary);
   font-weight: 500;
+  box-shadow: var(--shadow-btn-secondary);
 }
 
 .dt-actions .btn:hover:not(:disabled) {
   background: var(--bg-hover);
   border-color: var(--border-strong);
+  box-shadow: var(--shadow-btn-secondary);
 }
 
 .dt-actions .btn.dt-btn-on {

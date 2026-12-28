@@ -258,12 +258,14 @@ h2 {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  box-shadow: none;
 }
 
 .sidebar-collapse-btn:hover:not(:disabled) {
   background: var(--bg-hover);
   color: var(--text-primary);
   border-color: var(--border-subtle);
+  box-shadow: none;
 }
 
 .sidebar-search-btn {
@@ -280,6 +282,7 @@ h2 {
   font-size: 12px;
   font-weight: 400;
   cursor: pointer;
+  box-shadow: var(--shadow-inset);
   transition: border-color 0.14s ease, color 0.14s ease;
 }
 
@@ -287,6 +290,7 @@ h2 {
   background: var(--bg-input);
   border-color: var(--border-strong);
   color: var(--text-secondary);
+  box-shadow: var(--shadow-inset);
 }
 
 .sidebar-search-left {
@@ -675,6 +679,7 @@ label {
   border-radius: var(--radius-lg);
   padding: 20px;
   box-shadow: var(--shadow-card);
+  min-width: 0;
 }
 
 .card.flush {
@@ -1167,12 +1172,14 @@ td.cell-actions > * + * {
   font-size: 12px;
   padding: 6px 14px;
   border-radius: 7px;
+  box-shadow: none;
 }
 
 .seg-tabs button:hover:not(:disabled),
 .download-platform-toggle button:hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.04);
   color: var(--text-primary);
+  box-shadow: none;
 }
 
 .seg-tabs button.active,
@@ -1222,17 +1229,24 @@ td.cell-actions > * + * {
   font-weight: 500;
   font-size: 13px;
   padding: 10px 2px;
+  box-shadow: none;
 }
 
 .workspace-tab:hover:not(:disabled) {
   background: transparent;
   color: var(--text-primary);
+  box-shadow: none;
+}
+
+.workspace-tab:active:not(:disabled) {
+  transform: none;
 }
 
 .workspace-tab.active {
   background: transparent;
   color: var(--text-primary);
   border-bottom-color: var(--accent-violet);
+  box-shadow: none;
 }
 
 /* ==================== Modal & Slide-Over Drawer ==================== */
@@ -1281,11 +1295,13 @@ td.cell-actions > * + * {
   line-height: 1;
   padding: 4px 8px;
   border-radius: var(--radius-sm);
+  box-shadow: none;
 }
 
 .modal-close:hover:not(:disabled) {
   background: var(--bg-hover);
   color: var(--text-primary);
+  box-shadow: none;
 }
 
 .modal-body {
@@ -1616,7 +1632,7 @@ td.cell-actions > * + * {
   min-width: 0;
 }
 
-.download-sha {
+button.download-sha {
   background: transparent;
   border: none;
   padding: 2px 4px;
@@ -1624,11 +1640,13 @@ td.cell-actions > * + * {
   min-width: 0;
   flex: 1;
   justify-content: flex-start;
+  box-shadow: none;
 }
 
-.download-sha:hover:not(:disabled) {
+button.download-sha:hover:not(:disabled) {
   background: transparent;
   color: var(--accent-cyan);
+  box-shadow: none;
 }
 
 .download-sha .mono {
@@ -2066,12 +2084,14 @@ code.cmd {
   font-size: 11px;
   font-weight: 500;
   font-family: var(--font-mono);
+  box-shadow: none;
 }
 
 .chip-btn:hover:not(:disabled) {
   background: var(--bg-hover);
   border-color: var(--border-default);
   color: var(--text-primary);
+  box-shadow: none;
 }
 
 .chip-btn.active {
