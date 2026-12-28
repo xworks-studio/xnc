@@ -92,6 +92,14 @@ func (h *HostSession) broadcastControl(v json.RawMessage) {
 	}
 }
 
+// parseCaptureUnixUs 校验 MVP1 媒体包头并提取 captureUnixUs（微秒）。
+func parseCaptureUnixUs(data []byte) (uint64, bool) {
+	if len(data) < 34 || string(data[0:4]) != "MVP1" {
+		return 0, false
+	}
+	return binary.LittleEndian.Uint64(data[24:32]), true
+}
+
 // fanoutMedia 媒体包扇出（不修改内容；解析头部仅为延迟统计）。
 func (h *HostSession) fanoutMedia(data []byte) {
 	nBytes := uint64(len(data))
@@ -100,18 +108,16 @@ func (h *HostSession) fanoutMedia(data []byte) {
 	if h.hub != nil {
 		h.hub.rxBytes.Add(nBytes)
 	}
-	if len(data) >= 32 {
-		capUs := int64(binary.LittleEndian.Uint64(data[24:32]))
-		if capUs > 0 {
-			nowUs := time.Now().UnixNano() / 1000
-			d := nowUs - capUs
-			if d > 0 && d < 60_000_000 { // >60s 视为时钟偏差，丢弃样本
-				old := h.latEMAUs.Load()
-				if old == 0 {
-					h.latEMAUs.Store(d)
-				} else {
-					h.latEMAUs.Store(old + (d-old)/8)
-				}
+	if capUsRaw, ok := parseCaptureUnixUs(data); ok && capUsRaw > 0 {
+		capUs := int64(capUsRaw)
+		nowUs := time.Now().UnixNano() / 1000
+		d := nowUs - capUs
+		if d > 0 && d < 60_000_000 { // >60s 视为时钟偏差，丢弃样本
+			old := h.latEMAUs.Load()
+			if old == 0 {
+				h.latEMAUs.Store(d)
+			} else {
+				h.latEMAUs.Store(old + (d-old)/8)
 			}
 		}
 	}

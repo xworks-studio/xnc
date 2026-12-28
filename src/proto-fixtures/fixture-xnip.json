@@ -1,0 +1,27 @@
+{
+  "note": "XNIP 16-byte LE wire frame and M0 HMAC-SHA256 handshake golden vectors (shared Go proto/ipc and C++ native/core)",
+  "v1_ping_response": {
+    "flags": 1,
+    "msgType": 16,
+    "requestId": 3735928559,
+    "payloadHex": "786e63",
+    "wireHex": "584e495001011000efbeadde03000000786e63"
+  },
+  "hello": {
+    "pid": 4242,
+    "nonceHex": "000102030405060708090a0b0c0d0e0f",
+    "payloadHex": "92100000000102030405060708090a0b0c0d0e0f",
+    "wireHex": "584e495001000100000000001400000092100000000102030405060708090a0b0c0d0e0f"
+  },
+  "rfc4231_hmac": {
+    "key": "Jefe",
+    "data": "what do ya want for nothing?",
+    "macHex": "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+  },
+  "proof": {
+    "secretHex": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+    "nonceHex": "000102030405060708090a0b0c0d0e0f",
+    "proofHex": "8312d18b45f35987ab5a681c14a44ab110c54270a06c040edf82fe57979ae5d2",
+    "wireHex": "584e49500100030000000000200000008312d18b45f35987ab5a681c14a44ab110c54270a06c040edf82fe57979ae5d2"
+  }
+}

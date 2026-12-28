@@ -1,5 +1,10 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { expectDataFlags, FLAG_EOF, FLAG_PIC, FLAG_SOF, HDR_LEN, parseHdr } from "./proto.js";
+
+const mvp1Fixture = JSON.parse(
+  readFileSync(new URL("../../../../proto-fixtures/fixture-mvp1.json", import.meta.url), "utf8"),
+);
 
 describe("rtv proto", () => {
   it("rejects short buffers and bad magic", () => {
@@ -42,5 +47,25 @@ describe("rtv proto", () => {
     expect(expectDataFlags(0, 0, 3, false)).toBe(FLAG_SOF);
     expect(expectDataFlags(0, 1, 3, false)).toBe(FLAG_PIC);
     expect(expectDataFlags(1, 2, 3, true)).toBe(FLAG_EOF);
+  });
+
+  it("matches cross-language MVP1 golden fixture", () => {
+    expect(mvp1Fixture.cases.length).toBeGreaterThan(0);
+    for (const c of mvp1Fixture.cases) {
+      const buf = new Uint8Array(Buffer.from(c.headerHex, "hex"));
+      expect(parseHdr(buf), c.name).toEqual({
+        flags: c.flags,
+        blockIdx: c.blockIdx,
+        shardIndex: c.shardIndex,
+        dataShards: c.dataShards,
+        parityShards: c.parityShards,
+        blockTotal: c.blockTotal,
+        frameIndex: c.frameIndex,
+        codecId: c.codecId,
+        keyframe: c.keyframe,
+        captureUnixUs: c.captureUnixUs,
+        payloadLen: c.payloadLen,
+      });
+    }
   });
 });

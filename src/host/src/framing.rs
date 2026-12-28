@@ -355,4 +355,61 @@ mod tests {
         assert_eq!(m.capture_unix_us, 1725700000_123_456);
         assert_eq!(m.payload_len, 777);
     }
+
+    #[test]
+    fn mvp1_golden_fixture() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../proto-fixtures/fixture-mvp1.json");
+        let raw = std::fs::read_to_string(path).expect("read fixture-mvp1.json");
+        let doc: serde_json::Value = serde_json::from_str(&raw).expect("parse fixture-mvp1.json");
+        let cases = doc["cases"].as_array().expect("cases array");
+        assert!(!cases.is_empty());
+        for c in cases {
+            let name = c["name"].as_str().unwrap();
+            let flags = c["flags"].as_u64().unwrap() as u8;
+            let block_idx = c["blockIdx"].as_u64().unwrap() as u8;
+            let shard_index = c["shardIndex"].as_u64().unwrap() as u16;
+            let data_shards = c["dataShards"].as_u64().unwrap() as u16;
+            let parity_shards = c["parityShards"].as_u64().unwrap() as u16;
+            let block_total = c["blockTotal"].as_u64().unwrap() as u32;
+            let frame_index = c["frameIndex"].as_u64().unwrap() as u32;
+            let codec_id = c["codecId"].as_u64().unwrap() as u8;
+            let keyframe = c["keyframe"].as_bool().unwrap();
+            let capture_unix_us = c["captureUnixUs"].as_u64().unwrap();
+            let payload_len = c["payloadLen"].as_u64().unwrap() as u16;
+            let want_hex = c["headerHex"].as_str().unwrap().to_lowercase();
+
+            let mut buf = [0u8; HEADER_LEN];
+            write_header(
+                &mut buf,
+                flags,
+                block_idx,
+                shard_index,
+                data_shards,
+                parity_shards,
+                block_total,
+                frame_index,
+                codec_id,
+                u8::from(keyframe),
+                capture_unix_us,
+                payload_len,
+            );
+            let got_hex: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(got_hex, want_hex, "{name}: write_header mismatch");
+
+            let m = parse_header(&buf).unwrap_or_else(|| panic!("{name}: parse_header None"));
+            assert_eq!(m.flags, flags, "{name}: flags");
+            assert_eq!(m.block_idx, block_idx, "{name}: block_idx");
+            assert_eq!(m.shard_index, shard_index, "{name}: shard_index");
+            assert_eq!(m.data_shards, data_shards, "{name}: data_shards");
+            assert_eq!(m.parity_shards, parity_shards, "{name}: parity_shards");
+            assert_eq!(m.block_total, block_total, "{name}: block_total");
+            assert_eq!(m.frame_index, frame_index, "{name}: frame_index");
+            assert_eq!(m.codec_id, codec_id, "{name}: codec_id");
+            assert_eq!(m.keyframe, u8::from(keyframe), "{name}: keyframe");
+            assert_eq!(m.capture_unix_us, capture_unix_us, "{name}: capture_unix_us");
+            assert_eq!(m.payload_len, payload_len, "{name}: payload_len");
+        }
+        assert!(parse_header(&[0u8; HEADER_LEN - 1]).is_none());
+        assert!(parse_header(&[0u8; HEADER_LEN]).is_none());
+    }
 }
