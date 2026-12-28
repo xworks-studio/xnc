@@ -73,10 +73,11 @@ if (-not ($ReuseNative -and (Test-Path (Join-Path $bin "xnc-core.exe")))) {
         # 五进制版本同源：build.bat 读 XNC_VERSION 编进 /DXNC_VERSION 宏
         #（common/version.h）。作用域内设置，构建后还原。
         $env:XNC_VERSION = $Version
+        Push-Location (Join-Path $src "native\core")
         try {
-            $p = Start-Process -FilePath "cmd.exe" -ArgumentList "/c build.bat" -WorkingDirectory (Join-Path $src "native\core") -NoNewWindow -Wait -PassThru
-            $global:LASTEXITCODE = $p.ExitCode
+            & cmd.exe /c build.bat
         } finally {
+            Pop-Location
             Remove-Item Env:XNC_VERSION -ErrorAction SilentlyContinue
         }
     }
