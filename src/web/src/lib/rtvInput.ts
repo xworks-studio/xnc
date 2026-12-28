@@ -132,15 +132,30 @@ export function classifyKeyDown(e: KeyLike): {
   code?: string;
 } | null {
   if (e.isComposing || e.key === "Process" || e.key === "Dead") return null;
+  // Space 走 VK_SPACE（支持锁屏唤醒、弹窗激活、长按等原生按键语义）
+  if (e.code === "Space" || e.key === " ") {
+    return { kind: "code", code: "Space" };
+  }
   if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) {
     return { kind: "text", text: e.key };
   }
   return { kind: "code", code: e.code };
 }
 
-/** 粘贴组合键（Ctrl/Cmd+V，无 Alt——Alt+V 留给远端）。 */
-export function isPasteCombo(e: KeyLike): boolean {
-  return (e.ctrlKey || e.metaKey) && !e.altKey && e.code === "KeyV";
+/** 粗略检测当前浏览器是否运行在 macOS/iOS（用于 Cmd+V 与 Windows Win+V 区分）。 */
+export function detectIsMac(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
+}
+
+/**
+ * 粘贴组合键：macOS 匹配 Ctrl+V / Cmd+V；Windows/Linux 仅匹配 Ctrl+V，
+ * 把 Win+V（Meta+V）透传给远端 Windows 剪贴板历史。Alt+V 始终留给远端。
+ */
+export function isPasteCombo(e: KeyLike, isMac = detectIsMac()): boolean {
+  if (e.altKey || e.code !== "KeyV") return false;
+  if (isMac) return Boolean(e.ctrlKey || e.metaKey);
+  return Boolean(e.ctrlKey && !e.metaKey);
 }
 
 /**
@@ -148,5 +163,5 @@ export function isPasteCombo(e: KeyLike): boolean {
  * 与 classifyKeyDown 的判定保持一致。
  */
 export function isTextPathKey(e: KeyLike): boolean {
-  return e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey;
+  return classifyKeyDown(e)?.kind === "text";
 }

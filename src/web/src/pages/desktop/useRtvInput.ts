@@ -14,6 +14,8 @@ interface UseRtvInputOptions {
   pendingMoveRef: RefObject<{ x: number; y: number } | null>;
   inputAllowed: boolean;
   inputAllowedRef: RefObject<boolean>;
+  /** 弹窗/菜单打开时暂停远端键盘转发，但不释放控制租约。 */
+  keyboardPaused?: boolean;
 }
 
 export function useRtvInput({
@@ -22,6 +24,7 @@ export function useRtvInput({
   pendingMoveRef,
   inputAllowed,
   inputAllowedRef,
+  keyboardPaused = false,
 }: UseRtvInputOptions) {
   const [remoteClipLen, setRemoteClipLen] = useState(0);
   const [clipNotice, setClipNotice] = useState<string | null>(null);
@@ -34,6 +37,8 @@ export function useRtvInput({
   const pendingPasteRef = useRef<number | null>(null);
   const pasteTimerRef = useRef<number | undefined>(undefined);
   const suppressKeyUpRef = useRef<Set<string>>(new Set());
+  const pressedCodesRef = useRef<Set<string>>(new Set());
+  const wasKeyboardActiveRef = useRef(false);
 
   useEffect(() => {
     return () => {
@@ -154,9 +159,46 @@ export function useRtvInput({
     return () => canvas.removeEventListener("wheel", onWheel);
   }, [canvasRef, inputAllowed, inputAllowedRef, sendCtrlRef]);
 
+  const releaseAllRemoteKeys = useCallback(() => {
+    const send = sendCtrlRef.current;
+    const pressed = pressedCodesRef.current;
+    if (send) {
+      for (const code of pressed) {
+        send({ type: "input", event: "keyboard", kind: "up", code });
+      }
+      if (pressed.size > 0 || wasKeyboardActiveRef.current) {
+        send({ type: "input", event: "keyboard", kind: "release-all" });
+      }
+    }
+    pressed.clear();
+  }, [sendCtrlRef]);
+
+  const sendKeyCombo = useCallback(
+    (codes: readonly string[]) => {
+      if (!inputAllowedRef.current || !sendCtrlRef.current || codes.length === 0) return;
+      for (const code of codes) {
+        sendCtrlRef.current({ type: "input", event: "keyboard", kind: "down", code });
+      }
+      for (let i = codes.length - 1; i >= 0; i--) {
+        sendCtrlRef.current({ type: "input", event: "keyboard", kind: "up", code: codes[i] });
+      }
+    },
+    [inputAllowedRef, sendCtrlRef],
+  );
+
+  const keyboardActive = inputAllowed && !keyboardPaused;
+
   useEffect(() => {
-    if (!inputAllowed) return;
+    if (wasKeyboardActiveRef.current && !keyboardActive) {
+      releaseAllRemoteKeys();
+    }
+    wasKeyboardActiveRef.current = keyboardActive;
+  }, [keyboardActive, releaseAllRemoteKeys]);
+
+  useEffect(() => {
+    if (!keyboardActive) return;
     const suppress = suppressKeyUpRef.current;
+    const pressed = pressedCodesRef.current;
     const editable = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement | null;
       return t !== null && (t.tagName === "INPUT" || t.tagName === "TEXTAREA");
@@ -174,7 +216,8 @@ export function useRtvInput({
       if (!c) return;
       if (c.kind === "text") {
         sendCtrlRef.current?.({ type: "input", event: "keyboard", kind: "text", text: c.text });
-      } else {
+      } else if (c.code) {
+        pressed.add(c.code);
         sendCtrlRef.current?.({ type: "input", event: "keyboard", kind: "down", code: c.code });
       }
     };
@@ -184,16 +227,37 @@ export function useRtvInput({
       if (e.isComposing) return;
       if (suppress.delete(e.code)) return;
       if (isTextPathKey(e)) return;
+      // Windows Chromium 对 PrintScreen 只派发 keyup：无前置 keydown 时补发完整 down+up
+      if (e.code === "PrintScreen" && !pressed.has("PrintScreen")) {
+        sendCtrlRef.current?.({ type: "input", event: "keyboard", kind: "down", code: "PrintScreen" });
+        sendCtrlRef.current?.({ type: "input", event: "keyboard", kind: "up", code: "PrintScreen" });
+        return;
+      }
+      pressed.delete(e.code);
       sendCtrlRef.current?.({ type: "input", event: "keyboard", kind: "up", code: e.code });
+    };
+    const onBlur = () => {
+      suppress.clear();
+      releaseAllRemoteKeys();
+    };
+    const onVisibility = () => {
+      if (document.hidden) {
+        suppress.clear();
+        releaseAllRemoteKeys();
+      }
     };
     window.addEventListener("keydown", onDown);
     window.addEventListener("keyup", onUp);
+    window.addEventListener("blur", onBlur);
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       window.removeEventListener("keydown", onDown);
       window.removeEventListener("keyup", onUp);
+      window.removeEventListener("blur", onBlur);
+      document.removeEventListener("visibilitychange", onVisibility);
       suppress.clear();
     };
-  }, [inputAllowed, startPaste, sendCtrlRef]);
+  }, [keyboardActive, startPaste, sendCtrlRef, releaseAllRemoteKeys]);
 
   const mapToVideo = useCallback(
     (clientX: number, clientY: number) => {
@@ -241,6 +305,8 @@ export function useRtvInput({
     pasteText,
     setPasteText,
     sendPasteText,
+    sendKeyCombo,
+    releaseAllRemoteKeys,
     copyRemote,
     handleClipboardMsg,
     sendMouse,

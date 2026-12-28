@@ -275,6 +275,9 @@ fn handle_keyboard(v: &Value) {
                 send_op(Op::Unicode(unit, true));
             }
         }
+        "release-all" => {
+            send_op(Op::ReleaseAll);
+        }
         _ => {}
     }
 }
@@ -304,35 +307,40 @@ fn send_mouse(flags: u32, mouse_data: i32) {
     }
 }
 
-/// VK 模式键注入（enigo win_impl 同款）：wVk 与 wScan 同时填充——扫描码
-/// 取自前台窗口线程的键盘布局（MAPVK_VK_TO_VSC_EX，带扩展前缀），扫描码
-/// 高字节 0xE0/0xE1 置 KEYEVENTF_EXTENDEDKEY；与 keymap 表的静态扩展标记
-/// 取并集（e.code 已区分左右修饰键，表标记覆盖 _EX 缺失的形态）。
-fn send_key(vk: u16, extended: bool, up: bool) {
-    let (scan, scan_ext) = unsafe {
-        let fg = winapi::um::winuser::GetForegroundWindow();
-        let tid = winapi::um::winuser::GetWindowThreadProcessId(fg, std::ptr::null_mut());
-        let layout = winapi::um::winuser::GetKeyboardLayout(tid);
-        let scan = winapi::um::winuser::MapVirtualKeyExW(
-            vk as UINT,
-            winapi::um::winuser::MAPVK_VK_TO_VSC_EX,
-            layout,
-        ) as u32;
-        (scan, scan >> 8 == 0xE0 || scan >> 8 == 0xE1)
-    };
-    let mut flags = 0u32;
+/// 将 MapVirtualKeyExW(..., MAPVK_VK_TO_VSC_EX, ...) 的返回值拆分为
+/// SendInput 所需的低 8 位扫描码与 dwFlags（高字节 0xE0/0xE1 映射为
+/// KEYEVENTF_EXTENDEDKEY，避免把 0xE05B 原样塞入 wScan）。
+pub(crate) fn vk_scan_and_flags(scan: u32, extended: bool, up: bool) -> (u16, u32) {
+    let mut flags = if up { KEYEVENTF_KEYUP } else { 0u32 };
+    let scan_ext = (scan & 0xFF00) == 0xE000 || (scan & 0xFF00) == 0xE100;
     if extended || scan_ext {
         flags |= KEYEVENTF_EXTENDEDKEY;
     }
-    if up {
-        flags |= KEYEVENTF_KEYUP;
-    }
+    ((scan & 0xFF) as u16, flags)
+}
+
+/// VK 模式键注入（enigo win_impl 同款）：wVk 与 wScan 同时填充——扫描码
+/// 取自前台窗口线程的键盘布局（MAPVK_VK_TO_VSC_EX，带扩展前缀），高字节
+/// 0xE0/0xE1 转为 KEYEVENTF_EXTENDEDKEY 且 wScan 仅保留低 8 位 make code；
+/// 与 keymap 表的静态扩展标记取并集（e.code 已区分左右修饰键）。
+fn send_key(vk: u16, extended: bool, up: bool) {
+    let scan = unsafe {
+        let fg = winapi::um::winuser::GetForegroundWindow();
+        let tid = winapi::um::winuser::GetWindowThreadProcessId(fg, std::ptr::null_mut());
+        let layout = winapi::um::winuser::GetKeyboardLayout(tid);
+        winapi::um::winuser::MapVirtualKeyExW(
+            vk as UINT,
+            winapi::um::winuser::MAPVK_VK_TO_VSC_EX,
+            layout,
+        ) as u32
+    };
+    let (w_scan, flags) = vk_scan_and_flags(scan, extended, up);
     unsafe {
         let mut input: INPUT = std::mem::zeroed();
         input.type_ = INPUT_KEYBOARD;
         *input.u.ki_mut() = KEYBDINPUT {
             wVk: vk,
-            wScan: scan as u16,
+            wScan: w_scan,
             dwFlags: flags,
             time: 0,
             dwExtraInfo: 0,
@@ -362,5 +370,27 @@ fn send_unicode(unit: u16, up: bool) {
         if SendInput(1, &mut input, std::mem::size_of::<INPUT>() as c_int) != 1 {
             tracing::debug!("SendInput unicode failed");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vk_scan_and_flags_masks_extended_prefix() {
+        // VK_LWIN 扫描码为 0xE05B：wScan 必须剥离 0xE000 前缀并置 EXTENDEDKEY
+        let (w_scan, flags) = vk_scan_and_flags(0xE05B, true, false);
+        assert_eq!(w_scan, 0x5B);
+        assert_eq!(flags, KEYEVENTF_EXTENDEDKEY);
+
+        let (w_scan_up, flags_up) = vk_scan_and_flags(0xE05B, false, true);
+        assert_eq!(w_scan_up, 0x5B);
+        assert_eq!(flags_up, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP);
+
+        // 普通按键（如 KeyA = 0x001E）：不带 EXTENDEDKEY
+        let (w_scan_a, flags_a) = vk_scan_and_flags(0x001E, false, false);
+        assert_eq!(w_scan_a, 0x1E);
+        assert_eq!(flags_a, 0);
     }
 }

@@ -9,17 +9,50 @@ import { useRtvSession } from "./desktop/useRtvSession";
 import { useRtvInput } from "./desktop/useRtvInput";
 import "./desktop/desktop.css";
 
+interface KeyboardLockNavigator {
+  keyboard?: {
+    lock?: (keyCodes?: string[]) => Promise<void>;
+    unlock?: () => void;
+  };
+}
+
+const SYSTEM_KEY_COMBOS: readonly { label: string; codes: readonly string[] }[] = [
+  { label: "Win", codes: ["MetaLeft"] },
+  { label: "Win + R", codes: ["MetaLeft", "KeyR"] },
+  { label: "Win + D", codes: ["MetaLeft", "KeyD"] },
+  { label: "Win + E", codes: ["MetaLeft", "KeyE"] },
+  { label: "Win + L", codes: ["MetaLeft", "KeyL"] },
+  { label: "Win + V", codes: ["MetaLeft", "KeyV"] },
+  { label: "Alt + Tab", codes: ["AltLeft", "Tab"] },
+  { label: "Alt + F4", codes: ["AltLeft", "F4"] },
+  { label: "Ctrl + Shift + Esc", codes: ["ControlLeft", "ShiftLeft", "Escape"] },
+  { label: "PrintScreen", codes: ["PrintScreen"] },
+];
+
+const LOCKED_KEY_CODES = [
+  "MetaLeft",
+  "MetaRight",
+  "AltLeft",
+  "AltRight",
+  "Tab",
+  "Escape",
+  "F11",
+  "ContextMenu",
+];
+
 export default function DesktopLive() {
   const { nodeId = "" } = useParams();
   const [nodeName, setNodeName] = useState<string | null>(null);
   const [inputOn, setInputOn] = useState(false);
   const [statsOpen, setStatsOpen] = useState(false);
   const [isFs, setIsFs] = useState(false);
+  const [keysMenuOpen, setKeysMenuOpen] = useState(false);
   const [sasBusy, setSasBusy] = useState(false);
   const [sasMsg, setSasMsg] = useState<string | null>(null);
 
   const rootRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const keysMenuRef = useRef<HTMLDivElement | null>(null);
   const inputOnRef = useRef(false);
   const inputAllowedRef = useRef(false);
   const sasTimerRef = useRef<number | undefined>(undefined);
@@ -84,11 +117,45 @@ export default function DesktopLive() {
     pendingMoveRef: session.pendingMoveRef,
     inputAllowed,
     inputAllowedRef,
+    keyboardPaused: keysMenuOpen,
   });
 
   useEffect(() => {
     clipHandlerRef.current = input.handleClipboardMsg;
   }, [input.handleClipboardMsg]);
+
+  // 全屏且控制激活时启用 Keyboard Lock API，尽量把 Win/Alt+Tab 等系统键转发到远端。
+  useEffect(() => {
+    const nav = navigator as unknown as KeyboardLockNavigator;
+    const kb = nav.keyboard;
+    if (!kb) return;
+    if (isFs && inputAllowed) {
+      void kb.lock?.(LOCKED_KEY_CODES)?.catch(() => {});
+    } else {
+      kb.unlock?.();
+    }
+    return () => {
+      kb.unlock?.();
+    };
+  }, [isFs, inputAllowed]);
+
+  useEffect(() => {
+    if (!keysMenuOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (keysMenuRef.current && !keysMenuRef.current.contains(e.target as Node)) {
+        setKeysMenuOpen(false);
+      }
+    };
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setKeysMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDocDown);
+    window.addEventListener("keydown", onEsc);
+    return () => {
+      document.removeEventListener("mousedown", onDocDown);
+      window.removeEventListener("keydown", onEsc);
+    };
+  }, [keysMenuOpen]);
 
   const toggleFullscreen = useCallback(() => {
     const el = rootRef.current;
@@ -230,6 +297,41 @@ export default function DesktopLive() {
           >
             {sasBusy ? "Sending…" : "Ctrl+Alt+Del"}
           </button>
+          <div className="dt-menu-wrap" ref={keysMenuRef}>
+            <button
+              type="button"
+              className="btn"
+              disabled={session.viewOnly || !inputAllowed}
+              onClick={() => setKeysMenuOpen((v) => !v)}
+              title={
+                session.viewOnly
+                  ? "Read-only session (viewer role)"
+                  : inputAllowed
+                    ? "Send Windows or system key combinations"
+                    : "Take control first"
+              }
+            >
+              Keys ▾
+            </button>
+            {keysMenuOpen && inputAllowed && (
+              <div className="dt-menu" role="menu">
+                {SYSTEM_KEY_COMBOS.map((item) => (
+                  <button
+                    key={item.label}
+                    type="button"
+                    role="menuitem"
+                    className="dt-menu-item"
+                    onClick={() => {
+                      input.sendKeyCombo(item.codes);
+                      setKeysMenuOpen(false);
+                    }}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
           {sasMsg && <span className="dt-chip dt-chip-num">{sasMsg}</span>}
           <button
             type="button"

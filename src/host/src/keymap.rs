@@ -125,6 +125,10 @@ pub static KEYMAP: &[(&str, KeyDef)] = &[
     ("CapsLock", k(VK_CAPITAL)),
     ("NumLock", kx(VK_NUMLOCK)),
     ("Clear", k(VK_CLEAR)),
+    ("Help", k(VK_HELP)),
+    ("Convert", k(VK_CONVERT)),
+    ("NonConvert", k(VK_NONCONVERT)),
+    ("KanaMode", k(VK_KANA)),
     // ---- 修饰键（左右区分；右 Ctrl/Alt 为扩展键）----
     ("ShiftLeft", k(VK_LSHIFT)),
     ("ShiftRight", k(VK_RSHIFT)),
@@ -132,8 +136,10 @@ pub static KEYMAP: &[(&str, KeyDef)] = &[
     ("ControlRight", kx(VK_RCONTROL)),
     ("AltLeft", k(VK_LMENU)),
     ("AltRight", kx(VK_RMENU)),
-    ("MetaLeft", k(VK_LWIN)),
+    ("MetaLeft", kx(VK_LWIN)),
     ("MetaRight", kx(VK_RWIN)),
+    ("OSLeft", kx(VK_LWIN)),
+    ("OSRight", kx(VK_RWIN)),
     // ---- 小键盘（Enter/除号为扩展键）----
     ("Numpad0", k(VK_NUMPAD0)), ("Numpad1", k(VK_NUMPAD1)), ("Numpad2", k(VK_NUMPAD2)),
     ("Numpad3", k(VK_NUMPAD3)), ("Numpad4", k(VK_NUMPAD4)), ("Numpad5", k(VK_NUMPAD5)),
@@ -145,6 +151,8 @@ pub static KEYMAP: &[(&str, KeyDef)] = &[
     ("NumpadDecimal", k(VK_DECIMAL)),
     ("NumpadDivide", kx(VK_DIVIDE)),
     ("NumpadEnter", kx(VK_RETURN)),
+    ("NumpadComma", k(VK_DECIMAL)),
+    ("NumpadEqual", k(VK_OEM_PLUS)),
     // ---- 功能键 ----
     ("F1", k(VK_F1)), ("F2", k(VK_F2)), ("F3", k(VK_F3)), ("F4", k(VK_F4)),
     ("F5", k(VK_F5)), ("F6", k(VK_F6)), ("F7", k(VK_F7)), ("F8", k(VK_F8)),
@@ -156,11 +164,20 @@ pub static KEYMAP: &[(&str, KeyDef)] = &[
     ("AudioVolumeMute", k(VK_VOLUME_MUTE)),
     ("AudioVolumeUp", k(VK_VOLUME_UP)),
     ("AudioVolumeDown", k(VK_VOLUME_DOWN)),
-    ("MediaTrackNext", k(VK_MEDIA_NEXT_TRACK)),
-    ("MediaTrackPrevious", k(VK_MEDIA_PREV_TRACK)),
-    ("MediaPlayPause", k(VK_MEDIA_PLAY_PAUSE)),
-    ("BrowserBack", k(VK_BROWSER_BACK)),
-    ("BrowserForward", k(VK_BROWSER_FORWARD)),
+    ("MediaTrackNext", kx(VK_MEDIA_NEXT_TRACK)),
+    ("MediaTrackPrevious", kx(VK_MEDIA_PREV_TRACK)),
+    ("MediaStop", kx(VK_MEDIA_STOP)),
+    ("MediaPlayPause", kx(VK_MEDIA_PLAY_PAUSE)),
+    ("BrowserBack", kx(VK_BROWSER_BACK)),
+    ("BrowserForward", kx(VK_BROWSER_FORWARD)),
+    ("BrowserRefresh", kx(VK_BROWSER_REFRESH)),
+    ("BrowserStop", kx(VK_BROWSER_STOP)),
+    ("BrowserSearch", kx(VK_BROWSER_SEARCH)),
+    ("BrowserFavorites", kx(VK_BROWSER_FAVORITES)),
+    ("BrowserHome", kx(VK_BROWSER_HOME)),
+    ("LaunchMail", kx(VK_LAUNCH_MAIL)),
+    ("LaunchApp1", kx(VK_LAUNCH_APP1)),
+    ("LaunchApp2", kx(VK_LAUNCH_APP2)),
 ];
 
 #[cfg(test)]
@@ -185,20 +202,41 @@ mod tests {
 
     #[test]
     fn extended_set_matches_windows_semantics() {
-        // 右修饰键与导航/编辑键区必须带扩展位（漏掉会注入成左区等价键）
+        // 右修饰键、Windows 键与导航/编辑键区必须带扩展位（漏掉会注入成左区等价键）
         for code in [
             "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Insert", "Delete",
             "Home", "End", "PageUp", "PageDown", "ControlRight", "AltRight",
-            "MetaRight", "NumpadDivide", "NumpadEnter", "NumLock",
+            "MetaLeft", "MetaRight", "OSLeft", "OSRight",
+            "NumpadDivide", "NumpadEnter", "NumLock",
             "ContextMenu", "PrintScreen",
         ] {
             let def = lookup(code).unwrap_or_else(|| panic!("{code} expected in map"));
             assert!(def.extended, "{code} should be extended");
         }
-        // 左修饰键不得带扩展位
-        for code in ["ShiftLeft", "ControlLeft", "AltLeft", "MetaLeft"] {
+        // 左 Shift/Ctrl/Alt 不得带扩展位
+        for code in ["ShiftLeft", "ControlLeft", "AltLeft"] {
             let def = lookup(code).unwrap();
             assert!(!def.extended, "{code} should NOT be extended");
+        }
+    }
+
+    #[test]
+    fn extended_function_media_and_os_keys_present() {
+        assert_eq!(lookup("OSLeft").unwrap().vk, VK_LWIN as u16);
+        assert_eq!(lookup("OSRight").unwrap().vk, VK_RWIN as u16);
+        for i in 1..=24 {
+            let code = format!("F{i}");
+            assert!(lookup(&code).is_some(), "{code} expected in map");
+        }
+        for code in [
+            "PrintScreen", "Pause", "ContextMenu", "MediaStop",
+            "BrowserRefresh", "BrowserStop", "BrowserSearch",
+            "BrowserFavorites", "BrowserHome",
+            "LaunchMail", "LaunchApp1", "LaunchApp2",
+            "NumpadComma", "NumpadEqual",
+            "Help", "Clear", "Convert", "NonConvert", "KanaMode",
+        ] {
+            assert!(lookup(code).is_some(), "{code} expected in map");
         }
     }
 
