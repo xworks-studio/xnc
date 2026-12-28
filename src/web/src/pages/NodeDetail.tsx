@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams } from "react-router-dom";
 import { api, APIError } from "../api";
+import { useAuth } from "../useAuth";
 import StatusBadge from "../components/StatusBadge";
 import type { ClusterDTO, NodeDTO } from "../types";
 import OverviewTab from "./node-detail/OverviewTab";
@@ -13,6 +14,9 @@ type WorkspaceTab = "overview" | "terminal" | "exec" | "files";
 
 export default function NodeDetail() {
   const { id = "" } = useParams<{ id: string }>();
+  const navigate = useNavigate();
+  const { user } = useAuth();
+  const isAdmin = user?.is_admin === true;
   const [node, setNode] = useState<NodeDTO | null>(null);
   const [clusters, setClusters] = useState<ClusterDTO[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -82,6 +86,31 @@ export default function NodeDetail() {
     }
   }
 
+  async function deleteNode() {
+    if (
+      !node ||
+      !window.confirm(
+        `Permanently delete ${node.name}? The machine will be disconnected and removed from ${node.cluster}.`,
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    setActionError(null);
+    try {
+      await api<void>(`/api/nodes/${id}`, { method: "DELETE" });
+      navigate("/nodes");
+    } catch (err) {
+      if (err instanceof APIError && err.code === "FORBIDDEN") {
+        setActionError("permission denied");
+      } else {
+        setActionError(err instanceof Error ? err.message : "delete failed");
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
   if (error && !node) {
     return (
       <div className="page-stack">
@@ -96,6 +125,7 @@ export default function NodeDetail() {
 
   const clusterRole = clusters?.find((c) => c.name === node.cluster)?.role;
   const isOwner = clusterRole === "owner";
+  const canDelete = isOwner || isAdmin;
   const isViewer = clusterRole === "viewer";
   const canOperate = !isViewer;
 
@@ -147,6 +177,16 @@ export default function NodeDetail() {
                   Enable
                 </button>
               ))}
+            {canDelete && (
+              <button
+                type="button"
+                className="danger small"
+                disabled={busy}
+                onClick={() => void deleteNode()}
+              >
+                Delete
+              </button>
+            )}
           </div>
         </div>
 

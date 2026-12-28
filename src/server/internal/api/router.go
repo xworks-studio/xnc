@@ -341,8 +341,8 @@ func newRouterWithSession(st *db.Store, cfg config.Config, reg *registry.Registr
 		nr.With(maxBodyMiddleware(defaultJSONBodyLimit)).Post("/{id}/enable", h.nodeEnable)
 		// 跨 cluster 搬迁（0005）：源 ∧ 目标 cluster 双 owner
 		nr.With(maxBodyMiddleware(defaultJSONBodyLimit)).Post("/{id}/move", h.moveNode)
-		// 管理端硬删除节点：admin-only
-		nr.Delete("/{id}", h.adminDeleteNode)
+		// 硬删除节点：节点所属 cluster 的 owner 或平台 admin
+		nr.Delete("/{id}", h.deleteNode)
 	})
 
 	// 内嵌 Web UI 兜底（Phase 7）：作为最后一条注册，chi 静态路由
