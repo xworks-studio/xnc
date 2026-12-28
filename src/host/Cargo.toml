@@ -27,7 +27,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 winapi = { version = "0.3", features = [
     "winuser", "wingdi", "errhandlingapi", "winerror", "libloaderapi", "handleapi",
-    "winbase", # GlobalAlloc/GlobalLock/GlobalSize 族（剪贴板 HGLOBAL）
+    "winbase",  # GlobalAlloc/GlobalLock/GlobalSize 族（剪贴板 HGLOBAL）
+    "shellapi", # DragQueryFileW / HDROP（剪贴板 CF_HDROP 文件检测）
 ] }
 
 [profile.release]

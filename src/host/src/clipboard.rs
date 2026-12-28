@@ -34,18 +34,33 @@ pub const CHUNK_BYTES: usize = 16 * 1024;
 pub const MAX_TEXT_BYTES: usize = 256 * 1024;
 /// 分块数上限（DoS 防护：异常 total 直接丢弃）。
 const MAX_PARTS: usize = 64;
+/// 剪贴板文件列表上报上限（防一次复制大量小文件撑爆控制帧）。
+pub const MAX_CLIPBOARD_FILES: usize = 32;
 /// 轮询最小间隔（毫秒）。
 const POLL_INTERVAL_MS: u64 = 200;
+
+/// 远端剪贴板中复制的单个常规文件元数据（仅上报路径/名/大小，不上传文件内容）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ClipboardFile {
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+}
 
 static WORKER_TX: OnceLock<mpsc::SyncSender<ClipCmd>> = OnceLock::new();
 /// 自己最近一次写入产生的剪贴板序号（回环抑制）。
 static ANNOUNCED_SEQ: AtomicU32 = AtomicU32::new(0);
 /// 轮询状态（仅采集主线程访问，Mutex 只为 const 初始化）。
-static POLL: Mutex<PollState> = Mutex::new(PollState { next_at_ms: 0, last_seq: 0 });
+static POLL: Mutex<PollState> = Mutex::new(PollState {
+    next_at_ms: 0,
+    last_seq: 0,
+    last_sent_files: false,
+});
 
 struct PollState {
     next_at_ms: u64,
     last_seq: u32,
+    last_sent_files: bool,
 }
 
 enum ClipCmd {
@@ -113,13 +128,43 @@ pub fn poll(shared: &Shared) {
         st.last_seq = seq; // 自己刚写入：回环抑制，不回播
         return;
     }
-    match read_clipboard_text() {
+    match read_clipboard() {
         // Busy（被他进程占用）：不动 last_seq，下轮重试
         ReadOutcome::Busy => {}
-        // 非文本变化（图片/文件复制）：标记已见，不推送
-        ReadOutcome::NoText => st.last_seq = seq,
+        // 空或非文本非文件变化（如图片/仅目录）：标记已见；若上次是文件则通知前端清除下载按钮
+        ReadOutcome::Empty => {
+            st.last_seq = seq;
+            if st.last_sent_files {
+                st.last_sent_files = false;
+                shared.ctrl_send(ControlMsg(json!({
+                    "type": "clipboard",
+                    "event": "files-cleared",
+                    "seq": seq,
+                })));
+            }
+        }
+        ReadOutcome::Files(files) => {
+            st.last_seq = seq;
+            st.last_sent_files = true;
+            // 安全纪律：不打印具体文件路径/内容，仅记录数量与序号
+            tracing::debug!(seq, count = files.len(), "remote clipboard files detected");
+            shared.ctrl_send(ControlMsg(json!({
+                "type": "clipboard",
+                "event": "files-ready",
+                "seq": seq,
+                "files": files,
+            })));
+        }
         ReadOutcome::Text(text) => {
             st.last_seq = seq;
+            if st.last_sent_files {
+                st.last_sent_files = false;
+                shared.ctrl_send(ControlMsg(json!({
+                    "type": "clipboard",
+                    "event": "files-cleared",
+                    "seq": seq,
+                })));
+            }
             if text.is_empty() {
                 return; // 清空剪贴板不推送
             }
@@ -262,28 +307,99 @@ pub fn truncate_utf8(s: &str, max_bytes: usize) -> (&str, bool) {
 
 enum ReadOutcome {
     Text(String),
-    /// 剪贴板里没有 CF_UNICODETEXT（图片/文件等）
-    NoText,
+    /// 剪贴板中的常规文件列表（CF_HDROP）
+    Files(Vec<ClipboardFile>),
+    /// 剪贴板既无有效文件也无 CF_UNICODETEXT（图片/仅目录/空）
+    Empty,
     /// OpenClipboard 失败（被他进程占用）
     Busy,
 }
 
-/// 读取剪贴板文本。只尝试一次 OpenClipboard（采集线程调用，绝不重试阻塞）。
-fn read_clipboard_text() -> ReadOutcome {
-    unsafe {
+/// 纯逻辑过滤：从 CF_HDROP 路径列表中保留常规文件（跳过目录与失效路径），
+/// 上限为 MAX_CLIPBOARD_FILES。在 CloseClipboard 之后调用，避免持锁做磁盘 I/O。
+pub(crate) fn collect_clipboard_files(raw_paths: &[String]) -> Vec<ClipboardFile> {
+    let mut out = Vec::new();
+    for raw in raw_paths {
+        if out.len() >= MAX_CLIPBOARD_FILES {
+            break;
+        }
+        let Ok(meta) = std::fs::metadata(raw) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(name) = std::path::Path::new(raw)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+        else {
+            continue;
+        };
+        out.push(ClipboardFile {
+            path: raw.clone(),
+            name: name.to_string(),
+            size: meta.len(),
+        });
+    }
+    out
+}
+
+/// 读取剪贴板（优先检测 CF_HDROP 文件复制，其次读取 CF_UNICODETEXT 文本）。
+/// 只尝试一次 OpenClipboard（采集线程调用，绝不重试阻塞）。
+/// 磁盘 metadata 查询必须在 CloseClipboard 之后执行，避免长持全局剪贴板锁。
+fn read_clipboard() -> ReadOutcome {
+    let mut raw_paths: Option<Vec<String>> = None;
+    let out = unsafe {
         if winapi::um::winuser::OpenClipboard(std::ptr::null_mut()) == 0 {
             return ReadOutcome::Busy;
         }
-        let out = {
+        let inner = if winapi::um::winuser::IsClipboardFormatAvailable(winapi::um::winuser::CF_HDROP) != 0 {
+            let h = winapi::um::winuser::GetClipboardData(winapi::um::winuser::CF_HDROP);
+            let mut paths = Vec::new();
+            if !h.is_null() {
+                let hdrop = h as winapi::um::shellapi::HDROP;
+                let count = winapi::um::shellapi::DragQueryFileW(
+                    hdrop,
+                    0xFFFF_FFFF,
+                    std::ptr::null_mut(),
+                    0,
+                ) as usize;
+                let limit = count.min(MAX_CLIPBOARD_FILES);
+                for i in 0..limit {
+                    let needed = winapi::um::shellapi::DragQueryFileW(
+                        hdrop,
+                        i as u32,
+                        std::ptr::null_mut(),
+                        0,
+                    ) as usize;
+                    if needed == 0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u16; needed + 1];
+                    let copied = winapi::um::shellapi::DragQueryFileW(
+                        hdrop,
+                        i as u32,
+                        buf.as_mut_ptr(),
+                        buf.len() as u32,
+                    ) as usize;
+                    if copied > 0 {
+                        paths.push(String::from_utf16_lossy(&buf[..copied]));
+                    }
+                }
+            }
+            raw_paths = Some(paths);
+            ReadOutcome::Empty
+        } else {
             let h = winapi::um::winuser::GetClipboardData(winapi::um::winuser::CF_UNICODETEXT);
             if h.is_null() {
-                ReadOutcome::NoText
+                ReadOutcome::Empty
             } else {
                 let size = winapi::um::winbase::GlobalSize(h as winapi::shared::minwindef::HGLOBAL);
                 let p = winapi::um::winbase::GlobalLock(h as winapi::shared::minwindef::HGLOBAL)
                     as *const u16;
                 if p.is_null() {
-                    ReadOutcome::NoText
+                    ReadOutcome::Empty
                 } else {
                     // GlobalSize 含尾部 NUL；按实际内容截到首个 NUL
                     let cap = size / 2;
@@ -299,8 +415,18 @@ fn read_clipboard_text() -> ReadOutcome {
             }
         };
         winapi::um::winuser::CloseClipboard();
-        out
+        inner
+    };
+    if let Some(paths) = raw_paths {
+        let files = collect_clipboard_files(&paths);
+        return if files.is_empty() {
+            // 若复制的均为目录（无常规文件），不回退到可能残留的旧文本
+            ReadOutcome::Empty
+        } else {
+            ReadOutcome::Files(files)
+        };
     }
+    out
 }
 
 /// 写入剪贴板文本（worker 线程调用，从容重试打开）。
@@ -443,5 +569,40 @@ mod tests {
         assert!(a.push(1, 0, 2, "A").is_none());
         assert!(a.push(1, 0, 2, "A").is_none()); // 重复块不重复计数
         assert_eq!(a.push(1, 1, 2, "B").unwrap(), "AB");
+    }
+
+    #[test]
+    fn collect_clipboard_files_filters_dirs_missing_and_caps() {
+        let base = std::env::temp_dir().join(format!("xnc-clipfiles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let sub = base.join("subdir");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let f1 = base.join("hello.txt");
+        std::fs::write(&f1, b"12345").unwrap();
+        let missing = base.join("does-not-exist.bin");
+
+        let raw = vec![
+            sub.to_string_lossy().to_string(),
+            missing.to_string_lossy().to_string(),
+            f1.to_string_lossy().to_string(),
+        ];
+        let got = collect_clipboard_files(&raw);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].name, "hello.txt");
+        assert_eq!(got[0].size, 5);
+        assert_eq!(got[0].path, f1.to_string_lossy().to_string());
+
+        // 数量上限保护（MAX_CLIPBOARD_FILES）
+        let mut many = Vec::new();
+        for i in 0..(MAX_CLIPBOARD_FILES + 5) {
+            let p = base.join(format!("f-{i}.tmp"));
+            std::fs::write(&p, b"x").unwrap();
+            many.push(p.to_string_lossy().to_string());
+        }
+        assert_eq!(collect_clipboard_files(&many).len(), MAX_CLIPBOARD_FILES);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

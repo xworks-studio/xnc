@@ -8,6 +8,12 @@ import {
   truncateUtf8,
 } from "../../lib/rtvInput";
 
+export interface RemoteClipFile {
+  path: string;
+  name: string;
+  size: number;
+}
+
 interface UseRtvInputOptions {
   canvasRef: RefObject<HTMLCanvasElement | null>;
   sendCtrlRef: RefObject<((obj: unknown) => void) | null>;
@@ -27,6 +33,7 @@ export function useRtvInput({
   keyboardPaused = false,
 }: UseRtvInputOptions) {
   const [remoteClipLen, setRemoteClipLen] = useState(0);
+  const [remoteFiles, setRemoteFiles] = useState<RemoteClipFile[]>([]);
   const [clipNotice, setClipNotice] = useState<string | null>(null);
   const [pasteOpen, setPasteOpen] = useState(false);
   const [pasteText, setPasteText] = useState("");
@@ -94,10 +101,34 @@ export function useRtvInput({
       .catch(() => setClipNotice("Clipboard copy denied by browser"));
   }, []);
 
+  const clearRemoteFiles = useCallback(() => setRemoteFiles([]), []);
+
   const handleClipboardMsg = useCallback(
     (v: Record<string, unknown>, log: (s: string) => void) => {
       const ev = v.event;
-      if (ev === "text-chunk") {
+      if (ev === "files-ready") {
+        const raw = Array.isArray(v.files) ? v.files : [];
+        const parsed: RemoteClipFile[] = [];
+        for (const item of raw) {
+          if (!item || typeof item !== "object") continue;
+          const obj = item as Record<string, unknown>;
+          if (
+            typeof obj.path === "string" &&
+            typeof obj.name === "string" &&
+            typeof obj.size === "number" &&
+            Number.isFinite(obj.size) &&
+            obj.size >= 0
+          ) {
+            parsed.push({ path: obj.path, name: obj.name, size: obj.size });
+          }
+        }
+        if (parsed.length > 0) {
+          setRemoteFiles(parsed);
+          log(`Remote clipboard: ${parsed.length} file(s) ready to download`);
+        }
+      } else if (ev === "files-cleared") {
+        setRemoteFiles([]);
+      } else if (ev === "text-chunk") {
         const done = clipAssemblerRef.current.push({
           seq: Number(v.seq),
           index: Number(v.index),
@@ -105,6 +136,7 @@ export function useRtvInput({
           text: typeof v.text === "string" ? v.text : "",
         });
         if (done) {
+          setRemoteFiles([]);
           remoteClipRef.current = done.text;
           setRemoteClipLen(done.text.length);
           setClipNotice(`Remote clipboard updated (${done.text.length} chars)`);
@@ -186,7 +218,7 @@ export function useRtvInput({
     [inputAllowedRef, sendCtrlRef],
   );
 
-  const keyboardActive = inputAllowed && !keyboardPaused;
+  const keyboardActive = inputAllowed && !keyboardPaused && !pasteOpen;
 
   useEffect(() => {
     if (wasKeyboardActiveRef.current && !keyboardActive) {
@@ -298,6 +330,8 @@ export function useRtvInput({
 
   return {
     remoteClipLen,
+    remoteFiles,
+    clearRemoteFiles,
     clipNotice,
     setClipNotice,
     pasteOpen,
