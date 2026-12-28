@@ -108,6 +108,7 @@ self.onmessage = (ev) => {
       transportReliable = m.reliable === true;
       break;
     case 'reset':
+      lastCfgKey = '';
       pending.clear();
       stopGcTimer();
       decodeQueue.length = 0;
@@ -351,6 +352,7 @@ async function initDecoder(codec, gen, triggerFrame) {
       self.postMessage({ type: 'decoderError', error: String(e) });
       try { decoder?.close(); } catch {}
       decoder = null;
+      lastCfgKey = '';
       tsMeta.clear();
       waitingIdr = true;
       reportLoss({ frameIndex: lastDecodedFrameIndex >= 0 ? lastDecodedFrameIndex : triggerFrame.frameIndex }, 'decoder');
@@ -383,6 +385,7 @@ function feedDecoder(f, data) {
     self.postMessage({ type: 'decoderError', error: String(e) });
     try { decoder?.close(); } catch {}
     decoder = null;
+    lastCfgKey = '';
     tsMeta.clear();
     waitingIdr = true;
     reportLoss(f, 'decoder');

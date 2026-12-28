@@ -21,6 +21,8 @@ interface UseRtvInputOptions {
   inputAllowedRef: RefObject<boolean>;
   /** 弹窗/菜单打开时暂停远端键盘转发，但不释放控制租约。 */
   keyboardPaused?: boolean;
+  /** 远端剪贴板文件列表变化时通知外层（用于同步关闭多文件下载菜单）。 */
+  onRemoteFilesCount?: (count: number) => void;
 }
 
 export function useRtvInput({
@@ -29,6 +31,7 @@ export function useRtvInput({
   inputAllowed,
   inputAllowedRef,
   keyboardPaused = false,
+  onRemoteFilesCount,
 }: UseRtvInputOptions) {
   const [remoteClipLen, setRemoteClipLen] = useState(0);
   const [remoteFiles, setRemoteFiles] = useState<RemoteClipFile[]>([]);
@@ -180,7 +183,10 @@ export function useRtvInput({
       .catch(() => setClipNotice("Clipboard copy denied by browser"));
   }, []);
 
-  const clearRemoteFiles = useCallback(() => setRemoteFiles([]), []);
+  const clearRemoteFiles = useCallback(() => {
+    setRemoteFiles([]);
+    onRemoteFilesCount?.(0);
+  }, [onRemoteFilesCount]);
 
   const handleClipboardMsg = useCallback(
     (v: Record<string, unknown>, log: (s: string) => void) => {
@@ -203,10 +209,12 @@ export function useRtvInput({
         }
         if (parsed.length > 0) {
           setRemoteFiles(parsed);
+          onRemoteFilesCount?.(parsed.length);
           log(`Remote clipboard: ${parsed.length} file(s) ready to download`);
         }
       } else if (ev === "files-cleared") {
         setRemoteFiles([]);
+        onRemoteFilesCount?.(0);
       } else if (ev === "text-chunk") {
         const done = clipAssemblerRef.current.push({
           seq: Number(v.seq),
@@ -216,6 +224,7 @@ export function useRtvInput({
         });
         if (done) {
           setRemoteFiles([]);
+          onRemoteFilesCount?.(0);
           remoteClipRef.current = done.text;
           setRemoteClipLen(done.text.length);
           setClipNotice(`Remote clipboard updated (${done.text.length} chars)`);
@@ -249,7 +258,7 @@ export function useRtvInput({
         }
       }
     },
-    [sendCtrlRef],
+    [onRemoteFilesCount, sendCtrlRef],
   );
 
   useEffect(() => {

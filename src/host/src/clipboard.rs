@@ -125,7 +125,16 @@ pub fn poll(shared: &Shared) {
         return;
     }
     if seq == ANNOUNCED_SEQ.load(Ordering::Acquire) {
-        st.last_seq = seq; // 自己刚写入：回环抑制，不回播
+        st.last_seq = seq; // 自己刚写入文本：回环抑制，不回播文本
+        // 若浏览器在远端复制文件后执行了粘贴，旧文件已不在剪贴板，需通知前端清除下载按钮
+        if st.last_sent_files {
+            st.last_sent_files = false;
+            shared.ctrl_send(ControlMsg(json!({
+                "type": "clipboard",
+                "event": "files-cleared",
+                "seq": seq,
+            })));
+        }
         return;
     }
     match read_clipboard() {

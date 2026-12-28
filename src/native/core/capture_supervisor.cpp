@@ -204,6 +204,10 @@ void DesktopRestartLoop(uint32_t spawn_epoch, uint32_t session,
     bool degraded = false;
     {
       std::lock_guard<std::mutex> lk(g_capture.mu);
+      if (!g_capture.want_active || g_desktop.restart_epoch != spawn_epoch) {
+        g_desktop.restart_pending = false;
+        return;
+      }
       idx = g_desktop.crash_index;
       degraded = g_desktop.degraded;
     }
@@ -256,7 +260,8 @@ void DesktopRestartLoop(uint32_t spawn_epoch, uint32_t session,
       g_desktop.crash_index += 1;
       continue;
     }
-    if (g_desktop.restart_epoch != spawn_epoch || g_capture.valid) {
+    if (!g_capture.want_active || g_desktop.restart_epoch != spawn_epoch ||
+        g_capture.valid) {
       XNC_LOG_INFO("desktop restart superseded, killing fresh pid=%lu", r.pid);
       TerminateProcess(r.child, 1);
       CloseHandle(r.child);
@@ -365,6 +370,8 @@ Frame HandleStartCapture(const Frame& req, Watchdog* wd) {
 Frame HandleStopCapture(const Frame& req) {
   std::lock_guard<std::mutex> lk(g_capture.mu);
   g_capture.want_active = false;
+  // 无论当前 child 是否仍有效都递增 epoch，取消在途的 DesktopRestartLoop。
+  g_desktop.restart_epoch += 1;
   if (g_capture.valid && g_capture.child != nullptr) {
     XNC_LOG_INFO("stop_capture: terminating pid=%lu (graceful drain = Slice3)",
                  g_capture.pid);
@@ -379,6 +386,7 @@ Frame HandleStopCapture(const Frame& req) {
 void ShutdownCaptureChild() {
   std::lock_guard<std::mutex> lk(g_capture.mu);
   g_capture.want_active = false;
+  g_desktop.restart_epoch += 1;
   if (g_capture.valid && g_capture.child != nullptr) {
     XNC_LOG_INFO("shutdown: terminating capture child pid=%lu", g_capture.pid);
     TerminateCaptureChildLocked(g_capture.pid, g_capture.child);
@@ -410,6 +418,8 @@ void OnActiveConsoleSessionChanged(const WtsSessionChange& change) {
     }
     if (g_capture.want_active && !g_capture.cfg.empty() &&
         change.to != 0xFFFFFFFF) {
+      // 若旧子进程已提前退出（g_capture.valid==false），仍递增 epoch 使上一会话的重试线程失效。
+      g_desktop.restart_epoch += 1;
       // 登录/切换用户后立即尝试在新会话拉起 xnc-host，消除等待下一轮 StartCapture 的空窗。
       const CaptureSpawnResult r =
           CurrentSpawnFn()(change.to, g_capture.cfg, g_wd, g_desktop.degraded);

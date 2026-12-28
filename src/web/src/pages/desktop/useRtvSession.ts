@@ -260,9 +260,7 @@ export function useRtvSession({
             canvasRef.current.width = config.width;
             canvasRef.current.height = config.height;
           }
-          if (!gotFrame) {
-            setPhase((p) => (p === "hostOffline" ? "waiting" : p));
-          }
+          setPhase((p) => (p === "hostOffline" ? "waiting" : p));
           break;
         case "qosAdjust":
           appendLog(`QoS: fps=${v.fps} kbps=${v.bitrateKbps} fec=${v.fecPercentage}% (${v.reason})`);

@@ -122,7 +122,10 @@ export default function DesktopLive() {
     return () => ac.abort();
   }, [nodeId]);
 
-  const pauseInput = useCallback(() => setInputOn(false), []);
+  const pauseInput = useCallback(() => {
+    setInputOn(false);
+    setKeysMenuOpen(false);
+  }, []);
   const onClipboardMsg = useCallback(
     (v: Record<string, unknown>, log: (s: string) => void) => clipHandlerRef.current(v, log),
     [],
@@ -155,17 +158,36 @@ export default function DesktopLive() {
     inputAllowedRef.current = inputAllowed;
   }, [inputAllowed]);
 
+  const handleRemoteFilesCount = useCallback((count: number) => {
+    if (count <= 1) setDlMenuOpen(false);
+  }, []);
+
   const input = useRtvInput({
     canvasRef,
     sendCtrlRef: session.sendCtrlRef,
     inputAllowed,
     inputAllowedRef,
-    keyboardPaused: keysMenuOpen || dlMenuOpen || pendingUploadFiles !== null,
+    keyboardPaused: (keysMenuOpen && inputAllowed) || dlMenuOpen || pendingUploadFiles !== null,
+    onRemoteFilesCount: handleRemoteFilesCount,
   });
 
   useEffect(() => {
     clipHandlerRef.current = input.handleClipboardMsg;
   }, [input.handleClipboardMsg]);
+
+  useEffect(() => {
+    if (!dragActive) return;
+    const resetDrag = () => {
+      dragDepthRef.current = 0;
+      setDragActive(false);
+    };
+    window.addEventListener("dragend", resetDrag);
+    window.addEventListener("blur", resetDrag);
+    return () => {
+      window.removeEventListener("dragend", resetDrag);
+      window.removeEventListener("blur", resetDrag);
+    };
+  }, [dragActive]);
 
   useEffect(() => {
     if (!dlMenuOpen) return;
@@ -480,6 +502,7 @@ export default function DesktopLive() {
     if (session.viewOnly) return;
     if (controlSelf && inputOn) {
       setInputOn(false);
+      setKeysMenuOpen(false);
       session.sendCtrlRef.current?.({ type: "releaseControl" });
       return;
     }

@@ -601,8 +601,8 @@ mod tests {
             let back = ((dx as i64 * 3840) / 65536) as i32 - 1920;
             assert_eq!(back, x, "dual monitor x={x} dx={dx} back={back}");
         }
-        // 越界钳制
-        assert_eq!(virtual_screen_to_abs(-9999, -9999, -1920, 0, 3840, 1080), (1, 30));
+        // 越界钳制（65536 / (2 * 3840) = 8，65536 / (2 * 1080) = 30，均精确回映到原点像素）
+        assert_eq!(virtual_screen_to_abs(-9999, -9999, -1920, 0, 3840, 1080), (8, 30));
         let (dx_max, dy_max) = virtual_screen_to_abs(9999, 9999, 0, 0, 1920, 1080);
         assert!((0..=65535).contains(&dx_max));
         assert!((0..=65535).contains(&dy_max));
