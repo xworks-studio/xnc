@@ -932,7 +932,7 @@ func TestWriteWatchdogScriptContent(t *testing.T) {
 		"Start-Service -Name 'XNCAgent'",
 		"update-audit.json",
 		"update_rollback",
-		"-Filter ('*' + $from + '.exe')", // 通用后缀定位
+		"-Filter ('*-' + $from + '.exe')", // 通用后缀定位(带 '-' 防 1.0.0 误匹配 11.0.0)
 		"/VERYSILENT",
 		"installer-cache",
 		"rollback", // stash fallback lookup
@@ -945,10 +945,10 @@ func TestWriteWatchdogScriptContent(t *testing.T) {
 	if b[len(b)-1] != '\n' || b[len(b)-2] != '\r' {
 		t.Error("script must use CRLF")
 	}
-	// 回归钉：回滚源定位必须是通用后缀匹配（*<version>.exe，任意前缀与
-	// 频道后缀都命中——替代旧的枚举候选，杜绝拼名与遗漏两类问题），
-	// 缓存与 rollback stash 两个目录按序查找。
-	if got := strings.Count(s, "-Filter ('*' + $from + '.exe')"); got != 1 {
+	// 回归钉：回滚源定位必须是通用后缀匹配（*-<version>.exe，任意前缀与
+	// 频道后缀都命中且 '-' 分隔防止 1.0.0 误命中 11.0.0——替代旧的枚举候选，
+	// 杜绝拼名与遗漏两类问题），缓存与 rollback stash 两个目录按序查找。
+	if got := strings.Count(s, "-Filter ('*-' + $from + '.exe')"); got != 1 {
 		t.Errorf("suffix-glob lookups = %d, want 1", got)
 	}
 	if !strings.Contains(s, "@($cache, (Join-Path $cache 'rollback'))") {

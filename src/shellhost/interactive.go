@@ -23,6 +23,7 @@ const (
 // runInteractive 在一条已握手的连接上承载交互 shell 直至终态。
 func runInteractive(conn net.Conn, o *serverOpts) error {
 	defer conn.Close()
+	fw := &lockedFrameWriter{conn: conn}
 
 	cols, rows := o.cols, o.rows
 	if cols < 1 || cols > interactiveMaxDim {
@@ -32,27 +33,25 @@ func runInteractive(conn net.Conn, o *serverOpts) error {
 		rows = interactiveDefaultRows
 	}
 
-	// 启动参数镜像 agent/session/shell.go:-NoLogo;pwsh/powershell 加
-	// -NoExit -Command 主机名提示符(不经交互行编辑器,无回显)。
-	args := []string{"-NoLogo"}
+	// 启动参数:仅 pwsh/powershell 传 -NoLogo 与主机名提示符(避免 cmd/bash 误解析)。
+	var args []string
 	if o.profile == "PWSH" || o.profile == "POWERSHELL" {
-		args = append(args, "-NoExit", "-Command",
-			"function global:prompt { '[' + $env:COMPUTERNAME + '] PS ' + $executionContext.SessionState.Path.CurrentLocation + '> ' }")
+		args = []string{"-NoLogo", "-NoExit", "-Command",
+			"function global:prompt { '[' + $env:COMPUTERNAME + '] PS ' + $executionContext.SessionState.Path.CurrentLocation + '> ' }"}
 	}
-	pty, err := startConPTY(cols, rows, o.exe, args...)
+	pty, err := startConPTY(cols, rows, o.cwd, o.env, o.exe, args...)
 	if err != nil {
 		o.logger().Warn("shellhost conpty start failed", "err", err)
-		_ = writeFrame(conn, &ipc.Frame{MessageType: msgShellState, Payload: encodeState(stateSpawnFailed)})
-		_ = writeFrame(conn, &ipc.Frame{MessageType: msgShellExit, Payload: encodeExit(1)})
+		_ = fw.Write(&ipc.Frame{MessageType: msgShellState, Payload: encodeState(stateSpawnFailed)}, dataWriteTimeout)
+		_ = fw.Write(&ipc.Frame{MessageType: msgShellExit, Payload: encodeExit(1)}, dataWriteTimeout)
 		return nil
 	}
 	defer pty.KillAndClose()
 
 	// SHELL_BEGIN 先于任何输出帧。
-	_ = conn.SetWriteDeadline(time.Now().Add(dataWriteTimeout))
-	if err := writeFrame(conn, &ipc.Frame{
+	if err := fw.Write(&ipc.Frame{
 		MessageType: msgShellBegin, Payload: encodeBegin(uint16(cols), uint16(rows), o.profile),
-	}); err != nil {
+	}, dataWriteTimeout); err != nil {
 		return nil
 	}
 
@@ -63,10 +62,9 @@ func runInteractive(conn net.Conn, o *serverOpts) error {
 		for {
 			n, err := pty.outR.Read(buf)
 			if n > 0 {
-				_ = conn.SetWriteDeadline(time.Now().Add(dataWriteTimeout))
-				if we := writeFrame(conn, &ipc.Frame{
+				if we := fw.Write(&ipc.Frame{
 					MessageType: msgShellData, Payload: encodeData(streamStdout, buf[:n]),
-				}); we != nil {
+				}, dataWriteTimeout); we != nil {
 					return
 				}
 			}
@@ -113,21 +111,20 @@ func runInteractive(conn net.Conn, o *serverOpts) error {
 	case <-gone: // 对端断开 / KILL:杀树语义
 		killed = true
 	}
-	// 先收尾(KillAndClose 幂等,内含 5s 进程句柄等待),再上报终态:
-	// 杀树后的 GetExitCodeProcess 才可见。被杀路径(killed)落定的退出码
-	// 为 0 时不可信 —— force 非零;自然退出(含 0)不受影响(T2 评审修复:
-	// 被杀的 shell 绝不上报 exit 0)。
+	// 先收尾(KillAndClose 幂等,内含 5s 进程退出等待),再等待输出泵落定
+	// (有界 2s,避免丢失末尾输出),最后上报终态。
 	pty.KillAndClose()
-	var exitCode uint32
-	if pty.exitCode != nil {
-		exitCode = *pty.exitCode
-	} else {
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+	}
+	exitCode, ok := pty.ExitCode()
+	if !ok {
 		exitCode = 1 // 未捕获到退出码:视为异常终态
 	}
 	if killed && exitCode == 0 {
 		exitCode = 1
 	}
-	_ = conn.SetWriteDeadline(time.Now().Add(dataWriteTimeout))
-	_ = writeFrame(conn, &ipc.Frame{MessageType: msgShellExit, Payload: encodeExit(exitCode)})
+	_ = fw.Write(&ipc.Frame{MessageType: msgShellExit, Payload: encodeExit(exitCode)}, dataWriteTimeout)
 	return nil
 }

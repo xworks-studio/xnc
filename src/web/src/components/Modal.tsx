@@ -34,7 +34,7 @@ export default function Modal({
       >
         <div className="modal-head">
           <h2>{title}</h2>
-          <button className="modal-close" aria-label="Close" onClick={onClose}>
+          <button type="button" className="modal-close" aria-label="Close" onClick={onClose}>
             ×
           </button>
         </div>

@@ -12,7 +12,7 @@ use anyhow::{anyhow, Context, Result};
 use hwcodec::{
     common::{Quality, RateControl},
     ffmpeg::AVPixelFormat,
-    ffmpeg_ram::encode::{EncodeContext, EncodeFrame, Encoder},
+    ffmpeg_ram::encode::{EncodeContext, Encoder},
 };
 use scrap::{EncodeYuvFormat, Frame, HW_STRIDE_ALIGN, Pixfmt};
 
@@ -158,7 +158,7 @@ impl VideoEncoder {
     /// 与 scrap HwRamEncoder::yuvfmt() 相同的构造（布局跟随编码器
     /// linesize/offset）：NV12 单 UV 平面（v=0），I420 双平面（u/v 各自 offset）。
     pub fn yuvfmt(&self) -> EncodeYuvFormat {
-        let stride = self.enc.linesize.clone().drain(..).map(|i| i as usize).collect();
+        let stride = self.enc.linesize.iter().map(|&i| i as usize).collect();
         let pixfmt = if SOFT_ENCODER_CANDIDATES.contains(&self.name.as_str()) {
             Pixfmt::I420
         } else {

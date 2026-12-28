@@ -320,12 +320,29 @@ func (a *Agent) runConnected(ctx context.Context, b *binding.Binding) error {
 	c := connect.NewClient(server, k, info)
 	a.setConn(c)
 	defer a.setConn(nil)
-	// 每次连接就绪（含重连）重建 engine：旧 engine 的 sendControl 绑定旧连接，
-	// 其 active 会话已随断连作废，重建即正确语义。
+	var closePrevMu sync.Mutex
+	var prevClosers []func()
+	closePrev := func() {
+		closePrevMu.Lock()
+		cs := prevClosers
+		prevClosers = nil
+		closePrevMu.Unlock()
+		for _, fn := range cs {
+			fn()
+		}
+	}
+	defer closePrev()
+
+	// 每次连接就绪（含重连）重建 engine，并显式关闭上一轮持有的 core 管道连接。
 	c.OnReady = func(sendControl func(m proto.Message) error) {
+		closePrev()
+		var closers []func()
 		engine := session.NewEngine(slog.Default(), sendControl)
 		// exec/shell:凭据与 desktop 同源(env → XNCCore 服务缺省)。
 		shellHost := session.ShellHostFromStateDir(a.StateDir, slog.Default())
+		if cl, ok := shellHost.(interface{ Close() error }); ok {
+			closers = append(closers, func() { _ = cl.Close() })
+		}
 		engine.Register(proto.KindExec, &session.Exec{Log: slog.Default(), Host: shellHost, StateDir: a.StateDir})
 		engine.Register(proto.KindShell, &session.Shell{Log: slog.Default(), Host: shellHost})
 		engine.Register(proto.KindFile, session.NewFile(slog.Default()))
@@ -335,20 +352,17 @@ func (a *Agent) runConnected(ctx context.Context, b *binding.Binding) error {
 		// CU_UNSUPPORTED(session/cu_other.go)。
 		engine.Register(proto.KindComputerUse, session.NewCU(a.StateDir, slog.Default()))
 		engine.Register(proto.KindScreen, session.NewScreenHandler(a.StateDir))
-		// desktop(RTV thin):凭据 = env(dev)→ 生产缺省(XNCCore 服务的
-		// \\.\pipe\xnc-core + <StateDir>\core-secret.hex)；nodeId 取注册
-		// 身份(host 向 relay 注册用)。缺省零行为变化(refused 路径不变)。
-		// display 管理器供会话钩子触发/移除虚拟显示器（IDD）。
 		if dh := desktop.NewHandler(a.StateDir, k.NodeID, slog.Default(), a.displayMgr()); dh != nil {
 			engine.Register(proto.KindDesktop, dh)
+			closers = append(closers, func() { _ = dh.Close() })
 		}
+		closePrevMu.Lock()
+		prevClosers = closers
+		closePrevMu.Unlock()
 		c.Handler = engine
 
-		// 控制连接就绪（spec §9.4 自检的"WS 可达"判据）。先补报看门狗/
-		// 离线回滚留下的延迟审计（一次性），再做更新自检收尾（仅
-		// pending.to == 自报版本时有动作：成功删 pending+看门狗+写缓存+
-		// audit update_ok；失败主动回滚）。
-		upd.Report = sendControl
+		// 控制连接就绪（spec §9.4 自检的"WS 可达"判据）。
+		upd.SetReport(sendControl)
 		if ev, ok := updater.ConsumeAuditMarker(a.StateDir); ok {
 			slog.Warn("update: deferred rollback audit", "event", ev.Event,
 				"from", ev.From, "to", ev.To, "reason", ev.Reason)

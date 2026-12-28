@@ -26,12 +26,12 @@ func (q *Queries) AddMember(ctx context.Context, arg AddMemberParams) error {
 	return err
 }
 
-const countClusterOwners = `-- name: CountClusterOwners :one
-SELECT count(*) FROM cluster_members WHERE cluster_id = $1 AND role = 'owner'
+const countClusterMembers = `-- name: CountClusterMembers :one
+SELECT count(*) FROM cluster_members WHERE cluster_id = $1
 `
 
-func (q *Queries) CountClusterOwners(ctx context.Context, clusterID uuid.UUID) (int64, error) {
-	row := q.db.QueryRow(ctx, countClusterOwners, clusterID)
+func (q *Queries) CountClusterMembers(ctx context.Context, clusterID uuid.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, countClusterMembers, clusterID)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
@@ -92,20 +92,6 @@ func (q *Queries) ListMembers(ctx context.Context, clusterID uuid.UUID) ([]ListM
 		return nil, err
 	}
 	return items, nil
-}
-
-const removeMember = `-- name: RemoveMember :exec
-DELETE FROM cluster_members WHERE cluster_id = $1 AND user_id = $2
-`
-
-type RemoveMemberParams struct {
-	ClusterID uuid.UUID `json:"cluster_id"`
-	UserID    uuid.UUID `json:"user_id"`
-}
-
-func (q *Queries) RemoveMember(ctx context.Context, arg RemoveMemberParams) error {
-	_, err := q.db.Exec(ctx, removeMember, arg.ClusterID, arg.UserID)
-	return err
 }
 
 const removeMemberGuarded = `-- name: RemoveMemberGuarded :execrows

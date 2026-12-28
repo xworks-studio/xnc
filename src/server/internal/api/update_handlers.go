@@ -41,43 +41,17 @@ func (h *handlers) adminUploadRelease(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
-	if err := r.ParseMultipartForm(maxUploadBytes); err != nil {
+	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		respondError(w, proto.Err(400, proto.CodeInternal, "invalid multipart: "+err.Error()))
 		return
 	}
+	defer r.MultipartForm.RemoveAll()
 	version := r.FormValue("version")
 	if version == "" {
 		respondError(w, proto.Err(400, proto.CodeInternal, "version required"))
 		return
 	}
 	notes := r.FormValue("notes")
-
-	// bundle 部件已退役：明确拒绝而非忽略。
-	if len(r.MultipartForm.File["bundle"]) > 0 {
-		respondError(w, proto.Err(400, proto.CodeInternal, "bundle channel retired; upload setup.exe / linux tarball only"))
-		return
-	}
-
-	// setup（可选，与 linux 至少其一）：读入并校验先于 CreateRelease——
-	// 非法输入不留半截 release。
-	var setupBytes []byte
-	if sf, _, err := r.FormFile("setup"); err == nil {
-		defer sf.Close()
-		setupBytes, err = io.ReadAll(sf)
-		if err != nil {
-			respondError(w, proto.Err(400, proto.CodeInternal, "read setup: "+err.Error()))
-			return
-		}
-		if len(setupBytes) < 2 || setupBytes[0] != 'M' || setupBytes[1] != 'Z' {
-			respondError(w, proto.Err(400, proto.CodeInternal, "setup is not a Windows executable (MZ)"))
-			return
-		}
-	} else if len(r.MultipartForm.File["linux"]) == 0 {
-		respondError(w, proto.Err(400, proto.CodeInternal, "setup or linux file required"))
-		return
-	}
-
-	ctx := r.Context()
 	channel := r.FormValue("channel")
 	if channel == "" {
 		channel = "stable"
@@ -86,83 +60,108 @@ func (h *handlers) adminUploadRelease(w http.ResponseWriter, r *http.Request) {
 		respondError(w, proto.Err(400, proto.CodeInternal, "channel must be stable or dev"))
 		return
 	}
-	rel, err := h.st.Q().CreateRelease(ctx, sqlc.CreateReleaseParams{Version: version, Notes: notes, Channel: channel})
+
+	if len(r.MultipartForm.File["bundle"]) > 0 {
+		respondError(w, proto.Err(400, proto.CodeInternal, "bundle channel retired; upload setup.exe / linux tarball only"))
+		return
+	}
+
+	// 先读取并校验所有上传制品，再在单一事务内写入 release 与全部制品，
+	// 防止校验失败或中途写错留下半截 release。
+	type pendingArtifact struct {
+		name string
+		data []byte
+		sum  string
+	}
+	var artifacts []pendingArtifact
+	readPart := func(field, name string) ([]byte, bool, *proto.APIError) {
+		f, _, err := r.FormFile(field)
+		if err != nil {
+			return nil, false, nil
+		}
+		defer f.Close()
+		b, rerr := io.ReadAll(io.LimitReader(f, maxUploadBytes+1))
+		if rerr != nil {
+			return nil, false, proto.Err(400, proto.CodeInternal, "read "+field+": "+rerr.Error())
+		}
+		if int64(len(b)) > maxUploadBytes {
+			return nil, false, proto.Err(400, proto.CodeFileTooLarge, field+" exceeds upload limit")
+		}
+		return b, true, nil
+	}
+
+	if b, ok, aerr := readPart("setup", setupArtifactName); aerr != nil {
+		respondError(w, aerr)
+		return
+	} else if ok {
+		if len(b) < 2 || b[0] != 'M' || b[1] != 'Z' {
+			respondError(w, proto.Err(400, proto.CodeInternal, "setup is not a Windows executable (MZ)"))
+			return
+		}
+		s := sha256.Sum256(b)
+		artifacts = append(artifacts, pendingArtifact{name: setupArtifactName, data: b, sum: hex.EncodeToString(s[:])})
+	}
+
+	if b, ok, aerr := readPart("linux", linuxArtifactName); aerr != nil {
+		respondError(w, aerr)
+		return
+	} else if ok {
+		if len(b) < 2 || b[0] != 0x1f || b[1] != 0x8b {
+			respondError(w, proto.Err(400, proto.CodeInternal, "linux is not a gzip archive (1f 8b)"))
+			return
+		}
+		s := sha256.Sum256(b)
+		artifacts = append(artifacts, pendingArtifact{name: linuxArtifactName, data: b, sum: hex.EncodeToString(s[:])})
+	}
+
+	if len(artifacts) == 0 {
+		respondError(w, proto.Err(400, proto.CodeInternal, "setup or linux file required"))
+		return
+	}
+
+	if b, ok, aerr := readPart("cli", cliArtifactName); aerr != nil {
+		respondError(w, aerr)
+		return
+	} else if ok {
+		s := sha256.Sum256(b)
+		artifacts = append(artifacts, pendingArtifact{name: cliArtifactName, data: b, sum: hex.EncodeToString(s[:])})
+	}
+
+	if b, ok, aerr := readPart("cli-linux", cliLinuxArtifactName); aerr != nil {
+		respondError(w, aerr)
+		return
+	} else if ok {
+		s := sha256.Sum256(b)
+		artifacts = append(artifacts, pendingArtifact{name: cliLinuxArtifactName, data: b, sum: hex.EncodeToString(s[:])})
+	}
+
+	ctx := r.Context()
+	tx, err := h.st.Pool().Begin(ctx)
+	if err != nil {
+		respondError(w, proto.Err(500, proto.CodeInternal, "begin tx"))
+		return
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	q := h.st.Q().WithTx(tx)
+	rel, err := q.CreateRelease(ctx, sqlc.CreateReleaseParams{Version: version, Notes: notes, Channel: channel})
 	if err != nil {
 		respondError(w, proto.Err(500, proto.CodeInternal, "create release: "+err.Error()))
 		return
 	}
-
-	// setup.exe（release 内制品名）是 Windows 安装/更新的制品面：
-	// maybeOfferUpdate 按节点平台选它或 linux tarball 推送
-	// UPDATE_AVAILABLE；端点 /installer 与 /installer.json 由 setup_handlers
-	// 动态服务。
-	if setupBytes != nil {
-		ssum := sha256.Sum256(setupBytes)
-		if err := h.st.Q().PutArtifact(ctx, sqlc.PutArtifactParams{
-			ReleaseID: rel.ID, Name: setupArtifactName,
-			Sha256: hex.EncodeToString(ssum[:]), Size: int64(len(setupBytes)), Data: setupBytes,
+	for _, a := range artifacts {
+		if err := q.PutArtifact(ctx, sqlc.PutArtifactParams{
+			ReleaseID: rel.ID, Name: a.name,
+			Sha256: a.sum, Size: int64(len(a.data)), Data: a.data,
 		}); err != nil {
-			respondError(w, proto.Err(500, proto.CodeInternal, "store setup: "+err.Error()))
+			respondError(w, proto.Err(500, proto.CodeInternal, "store "+a.name+": "+err.Error()))
 			return
 		}
 	}
-
-	// linux tar.gz（gzip 魔数兜底校验）。
-	if lf, _, err := r.FormFile("linux"); err == nil {
-		defer lf.Close()
-		lb, rerr := io.ReadAll(lf)
-		if rerr != nil {
-			respondError(w, proto.Err(400, proto.CodeInternal, "read linux: "+rerr.Error()))
-			return
-		}
-		if len(lb) < 2 || lb[0] != 0x1f || lb[1] != 0x8b {
-			respondError(w, proto.Err(400, proto.CodeInternal, "linux is not a gzip archive (1f 8b)"))
-			return
-		}
-		lsum := sha256.Sum256(lb)
-		if err := h.st.Q().PutArtifact(ctx, sqlc.PutArtifactParams{
-			ReleaseID: rel.ID, Name: linuxArtifactName,
-			Sha256: hex.EncodeToString(lsum[:]), Size: int64(len(lb)), Data: lb,
-		}); err != nil {
-			respondError(w, proto.Err(500, proto.CodeInternal, "store linux: "+err.Error()))
-			return
-		}
+	if err := tx.Commit(ctx); err != nil {
+		respondError(w, proto.Err(500, proto.CodeInternal, "commit release: "+err.Error()))
+		return
 	}
-
-	if cf, _, cerr := r.FormFile("cli"); cerr == nil {
-		defer cf.Close()
-		cliBytes, rerr := io.ReadAll(cf)
-		if rerr != nil {
-			respondError(w, proto.Err(400, proto.CodeInternal, "read cli: "+rerr.Error()))
-			return
-		}
-		csum := sha256.Sum256(cliBytes)
-		if err := h.st.Q().PutArtifact(ctx, sqlc.PutArtifactParams{
-			ReleaseID: rel.ID, Name: cliArtifactName,
-			Sha256: hex.EncodeToString(csum[:]), Size: int64(len(cliBytes)), Data: cliBytes,
-		}); err != nil {
-			respondError(w, proto.Err(500, proto.CodeInternal, "store cli: "+err.Error()))
-			return
-		}
-	}
-
-	// cli-linux：裸 xnc 二进制（Linux CLI 自更新；chmod 由下载方负责）。
-	if cf, _, cerr := r.FormFile("cli-linux"); cerr == nil {
-		defer cf.Close()
-		cliBytes, rerr := io.ReadAll(cf)
-		if rerr != nil {
-			respondError(w, proto.Err(400, proto.CodeInternal, "read cli-linux: "+rerr.Error()))
-			return
-		}
-		csum := sha256.Sum256(cliBytes)
-		if err := h.st.Q().PutArtifact(ctx, sqlc.PutArtifactParams{
-			ReleaseID: rel.ID, Name: cliLinuxArtifactName,
-			Sha256: hex.EncodeToString(csum[:]), Size: int64(len(cliBytes)), Data: cliBytes,
-		}); err != nil {
-			respondError(w, proto.Err(500, proto.CodeInternal, "store cli-linux: "+err.Error()))
-			return
-		}
-	}
+	h.auditUser(u.ID, "release.upload", map[string]string{"version": version, "channel": channel})
 
 	respondJSON(w, http.StatusCreated, map[string]any{
 		"releaseId": rel.ID, "version": version,
@@ -217,6 +216,7 @@ func (h *handlers) adminDeleteRelease(w http.ResponseWriter, r *http.Request) {
 		respondError(w, proto.Err(404, "NOT_FOUND", "release not found"))
 		return
 	}
+	h.auditUser(u.ID, "release.delete", map[string]string{"releaseId": id.String()})
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -248,6 +248,7 @@ func (h *handlers) adminRollout(w http.ResponseWriter, r *http.Request) {
 			respondError(w, proto.Err(500, proto.CodeInternal, err.Error()))
 			return
 		}
+		h.auditUser(u.ID, "release.rollout.unpin", map[string]string{})
 		respondJSON(w, http.StatusOK, map[string]any{"unpinned": true})
 		return
 	}
@@ -286,6 +287,7 @@ func (h *handlers) adminRollout(w http.ResponseWriter, r *http.Request) {
 				offered = true
 			}
 		}
+		h.auditUser(u.ID, "release.rollout", map[string]string{"nodeId": req.NodeID, "channel": req.Channel})
 		respondJSON(w, http.StatusOK, map[string]any{"channel": req.Channel, "nodeId": req.NodeID, "offeredNow": offered})
 		return
 	}
@@ -310,6 +312,7 @@ func (h *handlers) adminRollout(w http.ResponseWriter, r *http.Request) {
 			offered = true
 		}
 	}
+	h.auditUser(u.ID, "release.rollout", map[string]string{"nodeId": req.NodeID, "version": req.Version, "channel": req.Channel})
 	respondJSON(w, http.StatusOK, map[string]any{"pinned": req.Version, "nodeId": req.NodeID, "offeredNow": offered})
 }
 
@@ -342,7 +345,7 @@ func (h *handlers) cliLatest(w http.ResponseWriter, r *http.Request) {
 		respondError(w, proto.Err(404, "NOT_FOUND", "no releases"))
 		return
 	}
-	art, err := h.st.Q().GetArtifact(r.Context(), sqlc.GetArtifactParams{
+	art, err := h.st.Q().GetArtifactMeta(r.Context(), sqlc.GetArtifactMetaParams{
 		ReleaseID: rel.ID, Name: cliArtifactFor(r.URL.Query().Get("os"))})
 	if err != nil {
 		respondError(w, proto.Err(404, "NOT_FOUND", "no cli artifact in latest release"))

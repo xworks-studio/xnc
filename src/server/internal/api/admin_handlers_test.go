@@ -116,11 +116,11 @@ func TestAdminClusterDelete(t *testing.T) {
 	require.NoError(t, decodeJSON(resp.Body, &e))
 	assert.Equal(t, proto.CodeClusterNotEmpty, e.Error.Code)
 
-	// 新建空 cluster；非 owner（普通用户，未加入）删除 → 403
+	// 新建空 cluster；非成员普通用户删除 → 404（统一防枚举语义）
 	resp2 := doJSON(t, srv.URL, "POST", "/api/clusters", admin, `{"name":"del-me"}`)
 	require.Equal(t, 201, resp2.StatusCode)
 	_, plainTok := createUserViaAPI(t, srv.URL, admin, "del-view@t.local", "Del")
-	assert.Equal(t, 403, doJSON(t, srv.URL, "DELETE",
+	assert.Equal(t, 404, doJSON(t, srv.URL, "DELETE",
 		"/api/clusters/del-me", plainTok, "").StatusCode)
 	// 不存在的 cluster → 404
 	assert.Equal(t, 404, doJSON(t, srv.URL, "DELETE",

@@ -46,10 +46,19 @@ func (w *rotatingWriter) Write(p []byte) (int, error) {
 	if w.broken {
 		return len(p), nil
 	}
+	if w.f == nil {
+		nf, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			return len(p), nil // 暂不可开时丢弃本次，避免写已关闭句柄永久失灵
+		}
+		w.f = nf
+		if st, serr := nf.Stat(); serr == nil {
+			w.size = st.Size()
+		}
+	}
 	if w.size+int64(len(p)) > w.max {
-		// 超限先轮转再落盘:当前记录进新文件,旧内容完整归档;
-		// 重开失败退回旧句柄继续追加(仅体积失控,不丢日志)。
 		_ = w.f.Close()
+		w.f = nil
 		for i := w.keep - 1; i >= 1; i-- {
 			_ = os.Rename(fmt.Sprintf("%s.%d", w.path, i), fmt.Sprintf("%s.%d", w.path, i+1))
 		}
@@ -58,6 +67,17 @@ func (w *rotatingWriter) Write(p []byte) (int, error) {
 				w.f = nf
 				w.size = 0
 			}
+		} else {
+			// Windows 上杀软/tail 占用时 rename 会失败：重开原文件追加，绝不滞留已关闭句柄。
+			if nf, oerr := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); oerr == nil {
+				w.f = nf
+				if st, serr := nf.Stat(); serr == nil {
+					w.size = st.Size()
+				}
+			}
+		}
+		if w.f == nil {
+			return len(p), nil
 		}
 	}
 	n, err := w.f.Write(p)
@@ -68,5 +88,10 @@ func (w *rotatingWriter) Write(p []byte) (int, error) {
 func (w *rotatingWriter) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.f.Close()
+	if w.f == nil {
+		return nil
+	}
+	err := w.f.Close()
+	w.f = nil
+	return err
 }

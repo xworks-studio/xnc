@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
-	"net/url"
 	"os"
 	"time"
 
@@ -49,19 +48,9 @@ func runRdp(cmd *cobra.Command, node string, localPort int) error {
 		return failAPI(cmd, e)
 	}
 
-	var created struct {
-		SessionID    string `json:"sessionId"`
-		Token        string `json:"token"`
-		WebsocketURL string `json:"websocketUrl"`
-	}
-	if e := cl.Do("POST", "/api/nodes/"+url.PathEscape(ref.ID)+"/tunnel",
-		map[string]any{"target": "rdp"}, &created); e != nil {
-		return failAPI(cmd, e)
-	}
-
-	ws, err := dialSession(cl.Base, created.WebsocketURL)
-	if err != nil {
-		return failAPI(cmd, proto.Err(0, "NETWORK", err.Error()))
+	ws, apiErr := cl.OpenSession(ref.ID, "tunnel", map[string]any{"target": "rdp"})
+	if apiErr != nil {
+		return failAPI(cmd, apiErr)
 	}
 	defer ws.CloseNow()
 	ctx := cmd.Context()
@@ -74,7 +63,7 @@ func runRdp(cmd *cobra.Command, node string, localPort int) error {
 	defer ln.Close()
 	port := ln.Addr().(*net.TCPAddr).Port
 
-	fmt.Fprintf(os.Stderr, "[xnc] tunnel ready: 127.0.0.1:%d → %s (rdp) — Ctrl+C to close\n", port, ref.Name)
+	fmt.Fprintf(os.Stderr, "[xnc] tunnel ready: 127.0.0.1:%d → %s (rdp) — Ctrl+C to close\n", port, ref.Label())
 
 	// launch the platform RDP client pointed at the local forward
 	rdpCmd, cerr := rdpClientCmd(port)

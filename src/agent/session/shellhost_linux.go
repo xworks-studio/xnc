@@ -263,6 +263,7 @@ func (p *directProc) Dropped() uint64 {
 }
 
 // Close 收线：解阻塞内部 goroutine、停超时定时器、关 ptmx。幂等。
+// p.streams 仅由 supervise() 在全部 pump 退出后关闭，避免与 pump 的 select 产生 send-on-closed panic。
 func (p *directProc) Close() error {
 	p.closeOnce.Do(func() {
 		close(p.done)
@@ -272,7 +273,7 @@ func (p *directProc) Close() error {
 		if p.ptmx != nil {
 			_ = p.ptmx.Close()
 		}
-		p.closeStreams()
+		p.killGroup()
 	})
 	return nil
 }

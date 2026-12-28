@@ -76,23 +76,25 @@ services:
 
   # cert-sync：caddy_data → ./rtv-certs 证书同步（每小时）。caddy 的 ACME
   # 自动续期保持 TCP443 有效，本 sidecar 让 RTV 腿共用同一真实 CA 证书
-  # （免新增 DNS-01 凭据；文件 0644 供 distroless nonroot 读取）。换用
-  # server 内嵌 ACME（XNC_ACME_DOMAIN + ALIDNS_*）时本服务可整体移除。
+  # （免新增 DNS-01 凭据；私钥 0640 + GID 65532 供 distroless nonroot 读取，
+  # 避免全局可读）。换用 server 内嵌 ACME（XNC_ACME_DOMAIN + ALIDNS_*）时
+  # 本服务可整体移除。
   cert-sync:
     image: alpine:3.20
     restart: unless-stopped
     volumes:
       - caddy_data:/caddy:ro
       - ./rtv-certs:/out
-    entrypoint: ["/bin/sh", "-c", "while true; do cp /caddy/caddy/certificates/*/xnc.app/xnc.app.crt /out/xnc.app.crt 2>/dev/null; cp /caddy/caddy/certificates/*/xnc.app/xnc.app.key /out/xnc.app.key 2>/dev/null; chmod 0644 /out/xnc.app.crt /out/xnc.app.key 2>/dev/null; sleep 3600; done"]
+    entrypoint: ["/bin/sh", "-c", "while true; do cp /caddy/caddy/certificates/*/xnc.app/xnc.app.crt /out/xnc.app.crt 2>/dev/null; cp /caddy/caddy/certificates/*/xnc.app/xnc.app.key /out/xnc.app.key 2>/dev/null; chmod 0644 /out/xnc.app.crt 2>/dev/null; chown 0:65532 /out/xnc.app.key 2>/dev/null; chmod 0640 /out/xnc.app.key 2>/dev/null; sleep 3600; done"]
     labels:
       com.centurylinklabs.watchtower.enable: "false"
 
-  # Watchtower：轮询 GHCR 自动更新 xnc-server（label 圈定范围，仅此一个
-  # 服务被管理；5 分钟一轮；--cleanup 清旧镜像；不做滚动重启——单实例）。
+  # Watchtower：默认停用（2026-09-08 运维决策：server 改走本地直推）；
+  # 仅显式 `--profile auto-update` 时启动。
   # GHCR 私有包授权：宿主 root 已 docker login ghcr.io（Watchtower 挂载
   # 同一 config.json）。
   watchtower:
+    profiles: ["auto-update"]
     # containrrr 原版 2023 归档、旧 Docker API 与新引擎不兼容（client
     # version 1.25 < 1.40）；nicholas-fedor 是维护中的接续 fork。
     image: ghcr.io/nicholas-fedor/watchtower:latest

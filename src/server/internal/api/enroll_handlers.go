@@ -6,8 +6,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -38,14 +40,24 @@ func (h *handlers) createEnrollToken(w http.ResponseWriter, r *http.Request) {
 		TTL     string `json:"ttl"`
 		MaxUses int32  `json:"maxUses"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		respondError(w, proto.Err(400, proto.CodeInternal, "bad request"))
+		return
+	}
 	ttl := h.cfg.EnrollTokenTTL
 	if req.TTL != "" {
-		if p, err := time.ParseDuration(req.TTL); err == nil {
-			ttl = p
+		p, err := time.ParseDuration(req.TTL)
+		if err != nil || p < time.Minute || p > 30*24*time.Hour {
+			respondError(w, proto.Err(400, proto.CodeInternal, "ttl must be between 1m and 720h"))
+			return
 		}
+		ttl = p
 	}
 	maxUses := int32(1)
+	if req.MaxUses < 0 || req.MaxUses > 10000 {
+		respondError(w, proto.Err(400, proto.CodeInternal, "maxUses must be between 1 and 10000"))
+		return
+	}
 	if req.MaxUses > 0 {
 		maxUses = req.MaxUses
 	}
@@ -57,7 +69,7 @@ func (h *handlers) createEnrollToken(w http.ResponseWriter, r *http.Request) {
 	t, err := h.st.Q().CreateEnrollmentToken(r.Context(), sqlc.CreateEnrollmentTokenParams{
 		ID: uuid.New(), ClusterID: c.ID, TokenHash: hash,
 		ExpiresAt: time.Now().Add(ttl), MaxUses: maxUses,
-		CreatedBy: auth.UserFrom(r.Context()).ID,
+		CreatedBy: pgUUID(auth.UserFrom(r.Context()).ID),
 	})
 	if err != nil {
 		respondError(w, proto.Err(500, proto.CodeInternal, "token save"))
@@ -103,7 +115,7 @@ func normalizePlatform(p string) string {
 // 批准的 adopt 语义）；token 路径异 key 维持 409（token 授权域不做身份接
 // 管）。req.Token 字段在此路径被忽略。
 func (h *handlers) enrollNode(ctx context.Context, clusterID uuid.UUID, req enrollReq,
-	tokenID *uuid.UUID, allowAdopt bool, auditAction string, auditActor uuid.UUID,
+	tokenID *uuid.UUID, allowAdopt bool, auditAction string, auditActor pgtype.UUID,
 ) (sqlc.Node, *proto.APIError) {
 	tx, err := h.st.Pool().Begin(ctx)
 	if err != nil {
@@ -150,7 +162,7 @@ func (h *handlers) enrollNode(ctx context.Context, clusterID uuid.UUID, req enro
 		}
 		for _, action := range []string{auditAction, "node_adopt"} {
 			if err := q.InsertAuditLog(ctx, sqlc.InsertAuditLogParams{
-				UserID:    pgtype.UUID{Bytes: auditActor, Valid: true},
+				UserID:    auditActor,
 				ClusterID: pgtype.UUID{Bytes: clusterID, Valid: true},
 				NodeID:    pgtype.UUID{Bytes: node.ID, Valid: true},
 				Action:    action, Metadata: []byte("{}"),
@@ -211,7 +223,7 @@ func (h *handlers) enrollNode(ctx context.Context, clusterID uuid.UUID, req enro
 	}
 	// audit_logs 的 user_id/cluster_id/node_id 为可空列，sqlc 生成 pgtype.UUID（见 Task 6 评审注记）。
 	if err := q.InsertAuditLog(ctx, sqlc.InsertAuditLogParams{
-		UserID:    pgtype.UUID{Bytes: auditActor, Valid: true},
+		UserID:    auditActor,
 		ClusterID: pgtype.UUID{Bytes: clusterID, Valid: true},
 		NodeID:    pgtype.UUID{Bytes: node.ID, Valid: true},
 		Action:    auditAction, Metadata: []byte("{}"),
@@ -257,6 +269,10 @@ func (h *handlers) agentEnroll(w http.ResponseWriter, r *http.Request) {
 	if _, err := h.st.Q().GetClusterByID(r.Context(), tok.ClusterID); err != nil {
 		respondError(w, proto.Err(410, proto.CodeEnrollmentTokenInvalid,
 			"cluster no longer exists"))
+		return
+	}
+	if strings.TrimSpace(req.Hostname) == "" || strings.TrimSpace(req.MachineID) == "" {
+		respondError(w, proto.Err(400, proto.CodeInternal, "hostname and machineId required"))
 		return
 	}
 	pub, err := base64.StdEncoding.DecodeString(req.PublicKey)

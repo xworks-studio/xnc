@@ -7,11 +7,7 @@ package main
 import (
 	"bufio"
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
-	"net"
 	"net/url"
 	"os"
 	"strconv"
@@ -19,165 +15,9 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
-	"golang.org/x/term"
 
 	"xnc/proto"
 )
-
-// ---- agentctl 管道客户端（wire 镜像，不 import agent 模块） ----
-
-// agentctlPipeName() 按平台提供默认管道/socket 名（与 agent/agentctl 的
-// 平台实现一致；Windows named pipe、Linux unix socket，实现在
-// agentctl_{windows,linux,other}.go）。
-
-// 协议 op 与 status 取值（镜像 agent/agentctl 常量）。
-const (
-	agentctlOpRegister   = "register"
-	agentctlOpDeregister = "deregister"
-	agentctlOpStatus     = "status"
-	agentctlOpUpgrade    = "upgrade"
-
-	agentctlStateUnregistered = "unregistered"
-	agentctlStateRegistered   = "registered"
-	agentctlStateOnline       = "online"
-)
-
-// agentctlReq / agentctlResp 镜像 agent/agentctl 的 Request/Response 字段
-// tag（单行 JSON 一问一答；多余字段忽略，前向兼容）。两处必须同步修改。
-type agentctlReq struct {
-	Op        string `json:"op"`
-	Server    string `json:"server,omitempty"`
-	ClusterID string `json:"clusterId,omitempty"`
-	JWT       string `json:"jwt,omitempty"`
-	Channel   string `json:"channel,omitempty"` // upgrade：目标频道 stable|dev
-	Action    string `json:"action,omitempty"`  // display：on | off | status
-}
-
-// agentctlUpdate 镜像 agent/agentctl.UpdateInfo（status 的在途更新进度，
-// 仅更新在途时出现）。
-type agentctlUpdate struct {
-	Phase string `json:"phase"` // checking | applying
-	From  string `json:"from,omitempty"`
-	To    string `json:"to,omitempty"`
-}
-
-// agentctlDisplay 镜像 agent/agentctl.DisplayInfo（display op 状态载荷）。
-type agentctlDisplay struct {
-	DriverInstalled bool   `json:"driverInstalled"`
-	DevicePresent   bool   `json:"devicePresent"`
-	VirtualActive   bool   `json:"virtualActive"`
-	PhysicalActive  bool   `json:"physicalActive"`
-	LidClosed       bool   `json:"lidClosed"`
-	LidKnown        bool   `json:"lidKnown"`
-	ForceLid        string `json:"forceLid,omitempty"`
-	AutoActive      bool   `json:"autoActive"`
-	ManualActive    bool   `json:"manualActive"`
-	Enabled         bool   `json:"enabled"`
-}
-
-type agentctlResp struct {
-	OK        bool             `json:"ok"`
-	NodeID    string           `json:"nodeId,omitempty"`
-	State     string           `json:"state,omitempty"`
-	Server    string           `json:"server,omitempty"`
-	ClusterID string           `json:"clusterId,omitempty"`
-	Channel   string           `json:"channel,omitempty"`
-	Version   string           `json:"version,omitempty"`
-	Triggered bool             `json:"triggered"`         // upgrade：false = 已在途（非错误，见 note）
-	Note      string           `json:"note,omitempty"`    // upgrade 在途说明
-	Update    *agentctlUpdate  `json:"update,omitempty"`  // status：在途更新进度
-	Display   *agentctlDisplay `json:"display,omitempty"` // display：状态载荷
-	Error     string           `json:"error,omitempty"`
-}
-
-// agentctlDial 是拨号缝隙（测试换 net.Pipe 假服务端；生产 = winio）。
-var agentctlDial = func(ctx context.Context, pipe string) (net.Conn, error) {
-	return dialAgentCtlPipe(ctx, pipe)
-}
-
-const agentctlMaxLine = 1 << 20 // 应答行上限（agent 侧应答远小于此）
-
-// agentctlRoundTrip 连接控制管道完成一次单行 JSON 请求/应答（每连接一问
-// 一答后关闭）；ctx 控制拨号与收发时限。
-func agentctlRoundTrip(ctx context.Context, req agentctlReq) (agentctlResp, error) {
-	conn, err := agentctlDial(ctx, agentctlPipeName())
-	if err != nil {
-		return agentctlResp{}, err
-	}
-	defer conn.Close()
-	if dl, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(dl)
-	}
-	b, err := json.Marshal(req)
-	if err != nil {
-		return agentctlResp{}, err
-	}
-	if _, err := conn.Write(append(b, '\n')); err != nil {
-		return agentctlResp{}, fmt.Errorf("write request: %w", err)
-	}
-	line, err := bufio.NewReader(io.LimitReader(conn, agentctlMaxLine)).ReadString('\n')
-	if err != nil && !(errors.Is(err, io.EOF) && line != "") {
-		return agentctlResp{}, fmt.Errorf("read response: %w", err)
-	}
-	var resp agentctlResp
-	if err := json.Unmarshal([]byte(strings.TrimSpace(line)), &resp); err != nil {
-		return agentctlResp{}, fmt.Errorf("decode response: %w", err)
-	}
-	return resp, nil
-}
-
-// agentctlCall 以默认时限完成一次管道往返（register 含 agent 内部 HTTP
-// 往返，给足 opTimeout 同量级的余量）。
-func agentctlCall(req agentctlReq) (agentctlResp, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 65*time.Second)
-	defer cancel()
-	return agentctlRoundTrip(ctx, req)
-}
-
-// pipeAPIError 把管道错误串 "<code>: <message>" 还原为 APIError——code 保持
-// 管道侧原样（本地码小写如 forbidden，服务端透传码大写如
-// MACHINE_ID_CONFLICT），Error() 文本与管道输出逐字一致；无码前缀按
-// INTERNAL 处理。
-func pipeAPIError(pipeErr string) *proto.APIError {
-	if code, msg, ok := strings.Cut(pipeErr, ": "); ok {
-		return proto.Err(0, code, msg)
-	}
-	return proto.Err(0, proto.CodeInternal, pipeErr)
-}
-
-// pipeExitCode 管道错误码 → 进程退出码：小写本地码归一大写后走 ExitCode
-// 映射（forbidden→241、MACHINE_ID_CONFLICT→244 等），未知码落 INTERNAL。
-func pipeExitCode(pipeErr string) int {
-	code, _, ok := strings.Cut(pipeErr, ": ")
-	if !ok {
-		return exitInternal
-	}
-	return ExitCode(proto.Err(0, strings.ToUpper(code), ""))
-}
-
-// errPipeUnreachable 统一管道拨号失败的报错（NETWORK → exit 245）。
-func errPipeUnreachable(err error) *proto.APIError {
-	return proto.Err(0, "NETWORK", fmt.Sprintf(
-		"agent service not reachable: %v (is XNC installed and the XNCAgent service running?)", err))
-}
-
-// failPipeOp 原样呈现管道 op 错误（错误串逐字透传）；forbidden 补提权
-// 控制台提示（§7 反注册要求 admin），MACHINE_ID_CONFLICT 补 --force 提示
-// （§6.4 409）。退出码按归一化错误码映射。
-func failPipeOp(cmd *cobra.Command, resp agentctlResp) error {
-	switch strings.ToUpper(pipeAPIError(resp.Error).Code) {
-	case proto.CodeForbidden:
-		fmt.Fprintln(os.Stderr, "deregister requires an administrator console - re-run from an elevated terminal")
-	case proto.CodeMachineIDConflict:
-		fmt.Fprintln(os.Stderr, "this machine is registered to another cluster - re-run with --force to rebind it")
-	}
-	if jsonOut(cmd) {
-		PrintJSON(false, nil, pipeAPIError(resp.Error))
-	} else {
-		fmt.Fprintln(os.Stderr, "xnc: "+resp.Error)
-	}
-	return &exitError{code: pipeExitCode(resp.Error), msg: resp.Error}
-}
 
 // ---- register ----
 
@@ -327,39 +167,12 @@ machine. Polls until the node is online and prints the panel URL.`,
 // （TTY 交互流；非交互严格 flag + stdin 一行密码），成功后按现行约定存
 // config。密码经共享 stdin 行读取器（后续 cluster 选择仍能读到下一行）。
 func registerLogin(cmd *cobra.Command, cfg Config, server, email string) (string, string, error) {
-	var token string
-	var user userDTO
-	if term.IsTerminal(int(os.Stdin.Fd())) {
-		deps := loginDeps{
-			promptEmail:    func() string { return promptLine("Email", cfg.RememberedEmail) },
-			promptPassword: promptPassword,
-			doLogin:        doLogin,
-		}
-		s, t, u, err := runLoginFlow(deps, server, email)
-		if err != nil {
-			return "", "", loginFlowError(cmd, err)
-		}
-		server, token, user = s, t, u
-	} else {
-		if email == "" {
-			return "", "", failUsage(cmd, "--email required in non-interactive mode")
-		}
-		password := stdinLine()
-		if password == "" {
-			return "", "", failUsage(cmd, "password expected on stdin")
-		}
-		t, u, apiErr := doLogin(server, email, password)
-		if apiErr != nil {
-			return "", "", failAPI(cmd, apiErr)
-		}
-		token, user = t, u
-	}
-	if err := SaveConfig(Config{Server: server, Token: token,
-		RememberedEmail: user.Email, Channel: savedChannel()}); err != nil {
-		return "", "", failAPI(cmd, proto.Err(0, proto.CodeInternal, "save config: "+err.Error()))
+	s, token, user, err := authenticateUser(cmd, cfg, server, email, stdinLine)
+	if err != nil {
+		return "", "", err
 	}
 	outf(cmd, "logged in as %s\n", user.Email)
-	return server, token, nil
+	return s, token, nil
 }
 
 // confirmRegister 单 cluster 确认（空输入/EOF 默认继续；§6.2「仅一个时

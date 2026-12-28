@@ -21,31 +21,17 @@ func configPath() string {
 
 // LoadConfig merges environment (XNC_SERVER/XNC_TOKEN) over the config file.
 // Flags are applied on top by the caller: flag > env > file.
+// 始终读取磁盘文件以保留 RememberedEmail 与 Channel（即使环境变量同时覆盖了 Server 和 Token）。
 func LoadConfig() (Config, error) {
 	var c Config
+	if b, err := os.ReadFile(configPath()); err == nil {
+		_ = json.Unmarshal(b, &c)
+	}
 	if v := os.Getenv("XNC_SERVER"); v != "" {
 		c.Server = v
 	}
 	if v := os.Getenv("XNC_TOKEN"); v != "" {
 		c.Token = v
-	}
-	if c.Server != "" && c.Token != "" {
-		return c, nil
-	}
-	b, err := os.ReadFile(configPath())
-	if err == nil {
-		var f Config
-		if json.Unmarshal(b, &f) == nil {
-			if c.Server == "" {
-				c.Server = f.Server
-			}
-			if c.Token == "" {
-				c.Token = f.Token
-			}
-			if c.RememberedEmail == "" {
-				c.RememberedEmail = f.RememberedEmail
-			}
-		}
 	}
 	return c, nil
 }

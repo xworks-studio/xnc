@@ -36,8 +36,12 @@ def main():
 
     c = paramiko.SSHClient()
     c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    ssh_host = env.get("SRV_SSH_HOST") or env.get("SRV_HOST")
+    if not ssh_host:
+        print("deploy/.env missing SRV_SSH_HOST (or SRV_HOST)")
+        return 1
     c.connect(
-        env["SRV_HOST"],
+        ssh_host,
         port=int(env.get("SRV_SSH_PORT") or 22),
         username=env["SRV_SSH_USER"],
         password=env.get("SRV_SSH_PASSWORD", ""),

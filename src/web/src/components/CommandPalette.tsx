@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api } from "../api";
-import { useAuth } from "../auth";
+import { useAuth } from "../useAuth";
 import type { ClusterDTO, NodeDTO } from "../types";
 import { SearchIcon } from "./Icons";
 
@@ -33,17 +33,17 @@ export default function CommandPalette({
   const [activeIdx, setActiveIdx] = useState(0);
 
   useEffect(() => {
-    let alive = true;
+    const ac = new AbortController();
     void Promise.all([
-      api<NodeDTO[]>("/api/nodes").catch(() => [] as NodeDTO[]),
-      api<ClusterDTO[]>("/api/clusters").catch(() => [] as ClusterDTO[]),
+      api<NodeDTO[]>("/api/nodes", { signal: ac.signal }).catch(() => [] as NodeDTO[]),
+      api<ClusterDTO[]>("/api/clusters", { signal: ac.signal }).catch(() => [] as ClusterDTO[]),
     ]).then(([ns, cs]) => {
-      if (!alive) return;
+      if (ac.signal.aborted) return;
       setNodes(ns);
       setClusters(cs);
     });
     return () => {
-      alive = false;
+      ac.abort();
     };
   }, []);
 

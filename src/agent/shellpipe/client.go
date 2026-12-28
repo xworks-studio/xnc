@@ -355,12 +355,14 @@ flush:
 		select {
 		case c.dataCh <- c.pend[0]:
 			c.pendBytes[c.pend[0].Stream] -= len(c.pend[0].Bytes)
+			c.pend[0] = Data{} // 清零引用，避免底层数组滞留已消费字节切片
 			c.pend = c.pend[1:]
 		default:
 			break flush
 		}
 	}
 	if len(c.pend) == 0 {
+		c.pend = nil
 		select {
 		case c.dataCh <- d:
 			c.mu.Unlock()

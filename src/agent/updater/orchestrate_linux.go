@@ -357,9 +357,31 @@ func (u *Updater) execTarballInstaller(staged string) error {
 	if err := os.Rename(tmpLink, xncCurrentLink); err != nil {
 		return err
 	}
+	pruneOldVersionDirs(version)
 	u.log().Info("update: switched current symlink", "version", version, "dest", dest)
 	// systemd 重启 = 本进程被停（不返回）；无 systemd/测试注入时正常返回。
 	return systemctlRestart()
+}
+
+// pruneOldVersionDirs 按语义版本序保留当前版 + 最近 2 个旧版，避免版本目录无限增长。
+func pruneOldVersionDirs(keepCurrent string) {
+	entries, err := os.ReadDir(xncVersionsDir)
+	if err != nil {
+		return
+	}
+	var names []string
+	for _, e := range entries {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") || e.Name() == keepCurrent {
+			continue
+		}
+		names = append(names, e.Name())
+	}
+	sort.Slice(names, func(i, j int) bool {
+		return CompareVersions(names[i], names[j]) > 0
+	})
+	for i := 2; i < len(names); i++ {
+		_ = os.RemoveAll(filepath.Join(xncVersionsDir, names[i]))
+	}
 }
 
 // extractTarGz 平铺解包（路径穿越防护：拒绝绝对路径与 ".." 段；保留可执行位）。
@@ -456,6 +478,9 @@ func candidateVersionDir(from string) (string, error) {
 		if cur != "" && p == cur {
 			continue // current 指向的不算回退源
 		}
+		if _, serr := os.Stat(filepath.Join(p, "bin", "xnc-agent")); serr != nil {
+			continue // 跳过残缺无可执行文件的目录
+		}
 		names = append(names, e.Name())
 	}
 	if len(names) == 0 {
@@ -464,7 +489,9 @@ func candidateVersionDir(from string) (string, error) {
 	if _, err := os.Stat(filepath.Join(xncVersionsDir, from, "bin", "xnc-agent")); err == nil {
 		return filepath.Join(xncVersionsDir, from), nil
 	}
-	sort.Sort(sort.Reverse(sort.StringSlice(names)))
+	sort.Slice(names, func(i, j int) bool {
+		return CompareVersions(names[i], names[j]) > 0
+	})
 	return filepath.Join(xncVersionsDir, names[0]), nil
 }
 

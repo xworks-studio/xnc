@@ -4,7 +4,27 @@
 //! shard = 完整包字节（34B 头 + payload）；发送端不填充短包（解码端补零运算）。
 //! 模型移植自 moonlight-common-c 的 NV_VIDEO_PACKET + RtpVideoQueue FEC 编码侧。
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
 use crate::rs::Rs;
+
+const RS_CACHE_CAP: usize = 64;
+
+fn cached_rs(k: usize, r: usize) -> Arc<Rs> {
+    static CACHE: OnceLock<Mutex<HashMap<(usize, usize), Arc<Rs>>>> = OnceLock::new();
+    let mu = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = mu.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(rs) = map.get(&(k, r)) {
+        return rs.clone();
+    }
+    let rs = Arc::new(Rs::new(k, r));
+    if map.len() >= RS_CACHE_CAP {
+        map.clear();
+    }
+    map.insert((k, r), rs.clone());
+    rs
+}
 
 pub const HEADER_LEN: usize = 34;
 pub const MAGIC: [u8; 4] = *b"MVP1";
@@ -33,21 +53,21 @@ pub struct FramePlan {
 /// 计算一帧的切分与 FEC 参数（docs/proto.md §1.2 规则）。
 /// 返回 (plan, 各 block 的数据 payload 切分)。
 pub fn plan_frame(frame_len: usize, fec_percentage: u8) -> FramePlan {
-    // 先按单 block 计算
+    // 先按单 block 计算：仅当 k1 + parity <= MAX_SHARDS_PER_BLOCK 时才走单块，
+    // 防止 k1 接近 255 时 parity 被静默截断。
     let k1 = frame_len.div_ceil(SHARD_PAYLOAD_TARGET).max(1);
-    if k1 <= MAX_SHARDS_PER_BLOCK {
-        let blocks = 1;
-        let k = k1;
-        let r = parity_for(k, fec_percentage).min(MAX_SHARDS_PER_BLOCK - k);
+    let r1 = parity_for(k1, fec_percentage);
+    if k1 + r1 <= MAX_SHARDS_PER_BLOCK {
         return FramePlan {
-            blocks,
-            k: vec![k],
-            r: vec![r],
-            shard_len: vec![HEADER_LEN + actual_payload_len(frame_len, k)],
+            blocks: 1,
+            k: vec![k1],
+            r: vec![r1],
+            shard_len: vec![HEADER_LEN + actual_payload_len(frame_len, k1)],
         };
     }
-    // 超单 block 容量 → 均分 ≤4 block
-    let blocks = k1.div_ceil(MAX_SHARDS_PER_BLOCK);
+    // 超单 block 容量 → 按含冗余的 max_k 均分至 ≤4 block
+    let max_k = (MAX_SHARDS_PER_BLOCK * 100 / (100 + fec_percentage as usize)).max(1);
+    let blocks = k1.div_ceil(max_k);
     if blocks > MAX_BLOCKS {
         // 超大帧：跳过 FEC（Sunshine 超大帧禁 FEC 同款行为）
         return FramePlan {
@@ -185,7 +205,7 @@ pub fn build_packets(frame: &[u8], frame_index: u32, codec_id: u8, keyframe: boo
                     v
                 })
                 .collect();
-            let rs = Rs::new(k, r);
+            let rs = cached_rs(k, r);
             for (j, parity) in rs.encode(&padded).into_iter().enumerate() {
                 let mut pkt = vec![0u8; HEADER_LEN + parity.len()];
                 write_header(
@@ -310,8 +330,11 @@ mod tests {
         let p = plan_frame(SHARD_PAYLOAD_TARGET * 10, 20);
         assert_eq!(p.k[0], 10);
         assert_eq!(p.r[0], 2); // ceil(10*20/100)=2
+        let p = plan_frame(SHARD_PAYLOAD_TARGET * 200, 20);
+        assert_eq!(p.blocks, 1); // 200 + 40 = 240 ≤ 255
         let p = plan_frame(SHARD_PAYLOAD_TARGET * 250, 20);
-        assert_eq!(p.blocks, 1); // 250 ≤ 255
+        assert_eq!(p.blocks, 2); // 250 + 50 > 255 -> 拆 2 块保完整校验冗余
+        assert!(p.k.iter().zip(p.r.iter()).all(|(&k, &r)| k + r <= 255));
         let p = plan_frame(SHARD_PAYLOAD_TARGET * 300, 20);
         assert_eq!(p.blocks, 2);
         assert!(p.k.iter().all(|&k| k <= 255));
@@ -331,5 +354,62 @@ mod tests {
         assert_eq!(m.frame_index, 123456);
         assert_eq!(m.capture_unix_us, 1725700000_123_456);
         assert_eq!(m.payload_len, 777);
+    }
+
+    #[test]
+    fn mvp1_golden_fixture() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../proto-fixtures/fixture-mvp1.json");
+        let raw = std::fs::read_to_string(path).expect("read fixture-mvp1.json");
+        let doc: serde_json::Value = serde_json::from_str(&raw).expect("parse fixture-mvp1.json");
+        let cases = doc["cases"].as_array().expect("cases array");
+        assert!(!cases.is_empty());
+        for c in cases {
+            let name = c["name"].as_str().unwrap();
+            let flags = c["flags"].as_u64().unwrap() as u8;
+            let block_idx = c["blockIdx"].as_u64().unwrap() as u8;
+            let shard_index = c["shardIndex"].as_u64().unwrap() as u16;
+            let data_shards = c["dataShards"].as_u64().unwrap() as u16;
+            let parity_shards = c["parityShards"].as_u64().unwrap() as u16;
+            let block_total = c["blockTotal"].as_u64().unwrap() as u32;
+            let frame_index = c["frameIndex"].as_u64().unwrap() as u32;
+            let codec_id = c["codecId"].as_u64().unwrap() as u8;
+            let keyframe = c["keyframe"].as_bool().unwrap();
+            let capture_unix_us = c["captureUnixUs"].as_u64().unwrap();
+            let payload_len = c["payloadLen"].as_u64().unwrap() as u16;
+            let want_hex = c["headerHex"].as_str().unwrap().to_lowercase();
+
+            let mut buf = [0u8; HEADER_LEN];
+            write_header(
+                &mut buf,
+                flags,
+                block_idx,
+                shard_index,
+                data_shards,
+                parity_shards,
+                block_total,
+                frame_index,
+                codec_id,
+                u8::from(keyframe),
+                capture_unix_us,
+                payload_len,
+            );
+            let got_hex: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(got_hex, want_hex, "{name}: write_header mismatch");
+
+            let m = parse_header(&buf).unwrap_or_else(|| panic!("{name}: parse_header None"));
+            assert_eq!(m.flags, flags, "{name}: flags");
+            assert_eq!(m.block_idx, block_idx, "{name}: block_idx");
+            assert_eq!(m.shard_index, shard_index, "{name}: shard_index");
+            assert_eq!(m.data_shards, data_shards, "{name}: data_shards");
+            assert_eq!(m.parity_shards, parity_shards, "{name}: parity_shards");
+            assert_eq!(m.block_total, block_total, "{name}: block_total");
+            assert_eq!(m.frame_index, frame_index, "{name}: frame_index");
+            assert_eq!(m.codec_id, codec_id, "{name}: codec_id");
+            assert_eq!(m.keyframe, u8::from(keyframe), "{name}: keyframe");
+            assert_eq!(m.capture_unix_us, capture_unix_us, "{name}: capture_unix_us");
+            assert_eq!(m.payload_len, payload_len, "{name}: payload_len");
+        }
+        assert!(parse_header(&[0u8; HEADER_LEN - 1]).is_none());
+        assert!(parse_header(&[0u8; HEADER_LEN]).is_none());
     }
 }

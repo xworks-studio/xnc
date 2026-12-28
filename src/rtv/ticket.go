@@ -43,6 +43,12 @@ const (
 
 	// tombstoneHorizon 墓碑保留时长：覆盖最长票 exp（24h）+ leeway。
 	tombstoneHorizon = 25 * time.Hour
+
+	// maxTicketBytes 票据字符串上限，防未认证超长载荷消耗 base64/JSON 解析。
+	maxTicketBytes = 4096
+
+	// tombSweepThreshold 墓碑表超过该容量时惰性清理过期条目，避免无界增长。
+	tombSweepThreshold = 1024
 )
 
 var (
@@ -210,10 +216,13 @@ func NewVerifier(pubHexes []string) (*Verifier, error) {
 	return v, nil
 }
 
-// Verify 校验并解析票据：签名（任一公钥）→ v/typ → exp（±leeway）→ 墓碑。
+// Verify 校验并解析票据：长度上限 → 签名（任一公钥，先于 JSON 解析）→ v/typ → exp（±leeway）→ 墓碑。
 func (v *Verifier) Verify(token string) (Ticket, error) {
+	if token == "" || len(token) > maxTicketBytes {
+		return Ticket{}, ErrBadToken
+	}
 	dot := strings.Index(token, "..")
-	if token == "" || dot <= 0 {
+	if dot <= 0 {
 		return Ticket{}, ErrBadToken
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(token[:dot])
@@ -221,11 +230,7 @@ func (v *Verifier) Verify(token string) (Ticket, error) {
 		return Ticket{}, ErrBadToken
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(token[dot+2:])
-	if err != nil {
-		return Ticket{}, ErrBadToken
-	}
-	var c ticketClaims
-	if err := json.Unmarshal(payload, &c); err != nil || c.V != ticketV1 {
+	if err != nil || len(sig) != ed25519.SignatureSize {
 		return Ticket{}, ErrBadToken
 	}
 	v.mu.Lock()
@@ -241,6 +246,10 @@ func (v *Verifier) Verify(token string) (Ticket, error) {
 	if !valid {
 		return Ticket{}, ErrBadToken
 	}
+	var c ticketClaims
+	if err := json.Unmarshal(payload, &c); err != nil || c.V != ticketV1 {
+		return Ticket{}, ErrBadToken
+	}
 	now := time.Now()
 	if now.After(time.Unix(c.Exp, 0).Add(ticketLeeway)) {
 		return Ticket{}, ErrExpired
@@ -250,7 +259,8 @@ func (v *Verifier) Verify(token string) (Ticket, error) {
 		Control: c.Cap != nil && c.Cap.Control, Input: c.Cap != nil && c.Cap.Input,
 		Name: c.NM, ExpiresAt: time.Unix(c.Exp, 0),
 	}
-	if killed := v.checkTomb(tombKey(c), now); killed {
+	// 节点级墓碑同时覆盖 host/viewer/sdata；会话级墓碑覆盖带 sid 的票据。
+	if v.isKilled(c.NID, c.SID, now) {
 		return Ticket{}, ErrKilled
 	}
 	return tk, nil
@@ -282,6 +292,13 @@ func (v *Verifier) Kill(nodeID, sessionID string) {
 	now := time.Now()
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if len(v.tomb) >= tombSweepThreshold {
+		for k, until := range v.tomb {
+			if now.After(until) {
+				delete(v.tomb, k)
+			}
+		}
+	}
 	if sessionID != "" {
 		v.tomb["s:"+sessionID] = now.Add(tombstoneHorizon)
 		return
@@ -291,16 +308,19 @@ func (v *Verifier) Kill(nodeID, sessionID string) {
 	}
 }
 
-func tombKey(c ticketClaims) string {
-	if c.Typ == TicketHost {
-		return "n:" + c.NID
-	}
-	return "s:" + c.SID
-}
-
-func (v *Verifier) checkTomb(key string, now time.Time) bool {
+func (v *Verifier) isKilled(nodeID, sessionID string, now time.Time) bool {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if nodeID != "" && v.checkTombLocked("n:"+nodeID, now) {
+		return true
+	}
+	if sessionID != "" && v.checkTombLocked("s:"+sessionID, now) {
+		return true
+	}
+	return false
+}
+
+func (v *Verifier) checkTombLocked(key string, now time.Time) bool {
 	until, ok := v.tomb[key]
 	if !ok {
 		return false

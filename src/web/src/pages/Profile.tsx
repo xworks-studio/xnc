@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import { api } from "../api";
-import { useAuth } from "../auth";
+import { useAuth } from "../useAuth";
 import Modal from "../components/Modal";
 import type { UserDTO } from "../types";
 

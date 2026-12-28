@@ -4,6 +4,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -69,57 +71,72 @@ func runUpdate(cmd *cobra.Command, channelFlag string) error {
 	}
 	fmt.Fprintf(cmd.OutOrStdout(), "%s -> %s [%s]\n", cliVersion, latest.Version, channelFlag)
 
-	// 2. 下载（Bearer 认证的裸 HTTP；os 参数选平台制品）。
-	body, err := downloadAuthenticated(cl, "/api/cli/download?channel="+channelFlag+"&os="+runtime.GOOS)
-	if err != nil {
-		return failAPI(cmd, proto.Err(0, "NETWORK", err.Error()))
+	// 2. 下载（Bearer 认证的裸 HTTP；os 参数选平台制品，带 ctx 与长超时）。
+	body, apiErr := downloadAuthenticated(cmd.Context(), cl, "/api/cli/download?channel="+channelFlag+"&os="+runtime.GOOS)
+	if apiErr != nil {
+		return failAPI(cmd, apiErr)
 	}
 	sum := sha256.Sum256(body)
 	if hex.EncodeToString(sum[:]) != latest.SHA256 {
-		return failAPI(cmd, proto.Err(0, "NETWORK", "sha256 mismatch (download corrupted?)"))
+		return failAPI(cmd, proto.Err(0, proto.CodeHashMismatch, "sha256 mismatch (download corrupted?)"))
 	}
 
 	// 3. 自替换（rename 舞）。
 	exe, err := os.Executable()
 	if err != nil {
-		return failUsage(cmd, err.Error())
+		return failAPI(cmd, proto.Err(0, proto.CodeInternal, err.Error()))
 	}
 	old := exe + ".old"
 	_ = os.Remove(old)
 	if err := os.Rename(exe, old); err != nil {
-		return failUsage(cmd, "backup current: "+err.Error())
+		return failAPI(cmd, proto.Err(0, proto.CodeInternal, "backup current: "+err.Error()))
 	}
 	if err := os.WriteFile(exe, body, 0o755); err != nil {
-		// 就位失败：恢复旧版（.old 还在）。
 		_ = os.Rename(old, exe)
-		return failUsage(cmd, "write new: "+err.Error())
+		return failAPI(cmd, proto.Err(0, proto.CodeInternal, "write new: "+err.Error()))
 	}
 	fmt.Fprintf(cmd.OutOrStdout(), "Updated to %s (old version backed up as %s, cleaned on next run)\n",
 		latest.Version, old)
 	return nil
 }
 
-// downloadAuthenticated 裸 HTTP GET（Bearer 头），返回响应体字节。
-func downloadAuthenticated(cl *Client, path string) ([]byte, error) {
-	req, err := http.NewRequest(http.MethodGet, cl.Base+path, nil)
+// downloadAuthenticated 裸 HTTP GET（Bearer 头 + CLI UA + 5m 超时），解包标准 {"error":{...}}。
+func downloadAuthenticated(ctx context.Context, cl *Client, path string) ([]byte, *proto.APIError) {
+	dctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	req, err := http.NewRequestWithContext(dctx, http.MethodGet, cl.Base+path, nil)
 	if err != nil {
-		return nil, err
+		return nil, proto.Err(0, "NETWORK", err.Error())
 	}
-	req.Header.Set("Authorization", "Bearer "+cl.Token)
-	resp, err := cl.HTTP.Do(req)
+	if cl.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+cl.Token)
+	}
+	req.Header.Set("User-Agent", "xnc-cli/"+cliVersion)
+	dlClient := &http.Client{Timeout: 5 * time.Minute}
+	resp, err := dlClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, proto.Err(0, "NETWORK", err.Error())
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		var e proto.APIError
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		if json.Unmarshal(b, &e) == nil && e.Code != "" {
-			return nil, &e
+		var env struct {
+			Error *proto.APIError `json:"error"`
 		}
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if json.Unmarshal(b, &env) == nil && env.Error != nil && env.Error.Code != "" {
+			env.Error.Status = resp.StatusCode
+			return nil, env.Error
+		}
+		return nil, proto.Err(resp.StatusCode, proto.CodeInternal, fmt.Sprintf("HTTP %d", resp.StatusCode))
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, 128<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, (128<<20)+1))
+	if err != nil {
+		return nil, proto.Err(0, "NETWORK", err.Error())
+	}
+	if len(body) > 128<<20 {
+		return nil, proto.Err(0, proto.CodeFileTooLarge, "downloaded CLI exceeds 128MB limit")
+	}
+	return body, nil
 }
 
 // cleanupOldCLI 启动时清扫自更新残留（幂等）。.old2 是历史版本自更新
@@ -132,15 +149,15 @@ func cleanupOldCLI() {
 	}
 }
 
-// savedChannel 读取保存的频道偏好（config.json 的 channel 字段）。
+// savedChannel 仅从 config.json 读取频道偏好（不合并环境变量）。
 func savedChannel() string {
-	cfg, _ := LoadConfig()
+	cfg, _ := readConfigFile()
 	return cfg.Channel
 }
 
-// saveChannel 持久化频道偏好（幂等——写入 config.json 但不覆盖 token）。
+// saveChannel 仅改写磁盘 config.json 的 channel 字段，绝不把 XNC_TOKEN/XNC_SERVER 环境变量落盘。
 func saveChannel(ch string) {
-	cfg, _ := LoadConfig()
+	cfg, _ := readConfigFile()
 	if cfg.Channel == ch {
 		return
 	}

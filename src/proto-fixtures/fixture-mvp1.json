@@ -1,0 +1,50 @@
+{
+  "note": "MVP1 34-byte little-endian media packet header golden vectors",
+  "cases": [
+    {
+      "name": "single-keyframe",
+      "flags": 3,
+      "blockIdx": 0,
+      "shardIndex": 0,
+      "dataShards": 1,
+      "parityShards": 2,
+      "blockTotal": 1,
+      "frameIndex": 42,
+      "codecId": 1,
+      "keyframe": true,
+      "captureUnixUs": 1766900000123456,
+      "payloadLen": 1000,
+      "headerHex": "4d5650310300000001000200010000002a00000001010000406adc76fc460600e803"
+    },
+    {
+      "name": "multi-block-data",
+      "flags": 4,
+      "blockIdx": 2,
+      "shardIndex": 17,
+      "dataShards": 64,
+      "parityShards": 13,
+      "blockTotal": 4,
+      "frameIndex": 9001,
+      "codecId": 1,
+      "keyframe": false,
+      "captureUnixUs": 1766900000999888,
+      "payloadLen": 1100,
+      "headerHex": "4d5650310402110040000d00040000002923000001000000d0c9e976fc4606004c04"
+    },
+    {
+      "name": "parity-shard",
+      "flags": 8,
+      "blockIdx": 1,
+      "shardIndex": 64,
+      "dataShards": 64,
+      "parityShards": 13,
+      "blockTotal": 3,
+      "frameIndex": 9001,
+      "codecId": 1,
+      "keyframe": false,
+      "captureUnixUs": 1766900000999888,
+      "payloadLen": 1134,
+      "headerHex": "4d5650310801400040000d00030000002923000001000000d0c9e976fc4606006e04"
+    }
+  ]
+}

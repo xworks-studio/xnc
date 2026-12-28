@@ -45,21 +45,26 @@ func main() {
 func run(server, token, node string) error {
 	hc := &http.Client{Timeout: 15 * time.Second}
 	// 1) node 解析（GET /api/nodes 返回裸数组，name 大小写不敏感匹配）
-	req, _ := http.NewRequest("GET", server+"/api/nodes", nil)
+	req, err := http.NewRequest("GET", server+"/api/nodes", nil)
+	if err != nil {
+		return fmt.Errorf("build nodes request: %w", err)
+	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := hc.Do(req)
 	if err != nil {
 		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("list nodes: status %d", resp.StatusCode)
 	}
 	var nodes []struct {
 		ID   string `json:"id"`
 		Name string `json:"name"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&nodes); err != nil {
-		resp.Body.Close()
 		return fmt.Errorf("decode nodes: %w", err)
 	}
-	resp.Body.Close()
 	var nodeID string
 	for _, n := range nodes {
 		if strings.EqualFold(n.Name, node) {
@@ -71,10 +76,12 @@ func run(server, token, node string) error {
 		return fmt.Errorf("node %q not found", node)
 	}
 
-	// 2) POST /shell —— 202 体与错误体共用一次 decode：错误时 error 字段
-	//    有值，成功时 token/websocketUrl 有值，无需二次读 body。
-	req2, _ := http.NewRequest("POST", server+"/api/nodes/"+nodeID+"/shell",
+	// 2) POST /shell —— 202 体与错误体共用一次 decode
+	req2, err := http.NewRequest("POST", server+"/api/nodes/"+nodeID+"/shell",
 		bytes.NewBufferString(`{"cols":80,"rows":25}`))
+	if err != nil {
+		return fmt.Errorf("build shell request: %w", err)
+	}
 	req2.Header.Set("Authorization", "Bearer "+token)
 	req2.Header.Set("Content-Type", "application/json")
 	resp2, err := hc.Do(req2)
@@ -94,8 +101,11 @@ func run(server, token, node string) error {
 		return fmt.Errorf("shell start: status %d code=%s", resp2.StatusCode, payload.Error.Code)
 	}
 
-	// 3) 拨 WS + 驱动
-	wsURL := strings.Replace(strings.Replace(server, "https://", "wss://", 1), "http://", "ws://", 1) + payload.WebsocketURL
+	// 3) 拨 WS + 驱动（兼容绝对 ws:// / wss:// 的 relay 数据面 URL）
+	wsURL := payload.WebsocketURL
+	if !strings.HasPrefix(wsURL, "ws://") && !strings.HasPrefix(wsURL, "wss://") {
+		wsURL = strings.Replace(strings.Replace(server, "https://", "wss://", 1), "http://", "ws://", 1) + payload.WebsocketURL
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	ws, _, err := websocket.Dial(ctx, wsURL, nil)
@@ -109,27 +119,39 @@ func run(server, token, node string) error {
 	}
 	fmt.Println("PASS: SHELL_BEGIN")
 
-	writeBin(ctx, ws, []byte("echo smoke-echo-ok\r"))
+	if err := writeBin(ctx, ws, []byte("echo smoke-echo-ok\r")); err != nil {
+		return err
+	}
 	if err := expectBinary(ctx, ws, "smoke-echo-ok"); err != nil {
 		return err
 	}
 	fmt.Println("PASS: echo")
 
-	writeText(ctx, ws, mustMsg("SHELL_RESIZE", proto.ShellResize{Cols: 100, Rows: 40}))
-	writeBin(ctx, ws, []byte("echo smoke-post-resize\r"))
+	if err := writeText(ctx, ws, mustMsg("SHELL_RESIZE", proto.ShellResize{Cols: 100, Rows: 40})); err != nil {
+		return err
+	}
+	if err := writeBin(ctx, ws, []byte("echo smoke-post-resize\r")); err != nil {
+		return err
+	}
 	if err := expectBinary(ctx, ws, "smoke-post-resize"); err != nil {
 		return err
 	}
 	fmt.Println("PASS: resize")
 
-	writeBin(ctx, ws, []byte{0x03})
-	writeBin(ctx, ws, []byte("echo smoke-after-ctrlc\r"))
+	if err := writeBin(ctx, ws, []byte{0x03}); err != nil {
+		return err
+	}
+	if err := writeBin(ctx, ws, []byte("echo smoke-after-ctrlc\r")); err != nil {
+		return err
+	}
 	if err := expectBinary(ctx, ws, "smoke-after-ctrlc"); err != nil {
 		return err
 	}
 	fmt.Println("PASS: ctrl-c survive")
 
-	writeBin(ctx, ws, []byte("exit\r"))
+	if err := writeBin(ctx, ws, []byte("exit\r")); err != nil {
+		return err
+	}
 	if err := expectClose(ctx, ws); err != nil {
 		return err
 	}
@@ -223,23 +245,23 @@ func expectClose(ctx context.Context, ws *websocket.Conn) error {
 }
 
 // writeBin 客户端键入 → pty（binary 帧）。
-func writeBin(ctx context.Context, ws *websocket.Conn, b []byte) {
+func writeBin(ctx context.Context, ws *websocket.Conn, b []byte) error {
 	wctx, cancel := context.WithTimeout(ctx, frameTimeout)
 	defer cancel()
 	if err := ws.Write(wctx, websocket.MessageBinary, b); err != nil {
-		fmt.Fprintln(os.Stderr, "FAIL: write binary:", err)
-		os.Exit(1)
+		return fmt.Errorf("write binary: %w", err)
 	}
+	return nil
 }
 
 // writeText 发送控制 text 帧（如 SHELL_RESIZE）。
-func writeText(ctx context.Context, ws *websocket.Conn, b []byte) {
+func writeText(ctx context.Context, ws *websocket.Conn, b []byte) error {
 	wctx, cancel := context.WithTimeout(ctx, frameTimeout)
 	defer cancel()
 	if err := ws.Write(wctx, websocket.MessageText, b); err != nil {
-		fmt.Fprintln(os.Stderr, "FAIL: write text:", err)
-		os.Exit(1)
+		return fmt.Errorf("write text: %w", err)
 	}
+	return nil
 }
 
 // mustMsg 静态 payload 打包 text 帧：NewMsg/Marshal 对固定结构不会失败。

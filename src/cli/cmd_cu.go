@@ -19,7 +19,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -75,17 +74,9 @@ func cuOpenSession(cmd *cobra.Command, nodeRef string, body map[string]any) (*we
 	if e != nil {
 		return nil, nil, failAPI(cmd, e)
 	}
-	var created struct {
-		SessionID    string `json:"sessionId"`
-		Token        string `json:"token"`
-		WebsocketURL string `json:"websocketUrl"`
-	}
-	if e := cl.Do("POST", "/api/nodes/"+url.PathEscape(ref.ID)+"/computer-use", body, &created); e != nil {
-		return nil, nil, failAPI(cmd, e)
-	}
-	ws, err := dialSession(cl.Base, created.WebsocketURL)
-	if err != nil {
-		return nil, nil, failAPI(cmd, proto.Err(0, "NETWORK", err.Error()))
+	ws, apiErr := cl.OpenSession(ref.ID, "computer-use", body)
+	if apiErr != nil {
+		return nil, nil, failAPI(cmd, apiErr)
 	}
 	return ws, &cuClient{ws: ws}, nil
 }
@@ -143,7 +134,7 @@ func runCUApps(cmd *cobra.Command, nodeRef string, body map[string]any) error {
 		ferr = cu.send(ctx, sf)
 	}
 	if ferr != nil {
-		return failAPI(cmd, proto.Err(0, "NETWORK", err.Error()))
+		return failAPI(cmd, proto.Err(0, "NETWORK", ferr.Error()))
 	}
 	f, apiErr := cu.recv(ctx)
 	if apiErr != nil {
@@ -245,10 +236,9 @@ func runCUController(cmd *cobra.Command, nodeRef string, body map[string]any) er
 		resp, apiErr := cu.recv(ctx)
 		if apiErr != nil {
 			// CU_ERROR = 会话级终态(引擎死亡/不支持/离线),agent 随后即
-			// 关 WS——继续循环只会在下一次 send 上以 NETWORK 二次报错,
-			// 且退出码依赖输入顺序(审查 P1)。作为末行输出并按稳定码退出。')
+			// 关 WS——输出单个 JSON 错误 envelope 并按稳定码退出（避免双重输出）。
 			PrintJSON(false, nil, apiErr)
-			return failAPI(cmd, apiErr)
+			return &exitError{code: ExitCode(apiErr), msg: apiErr.Error()}
 		}
 		var data any
 		switch resp.Type {

@@ -92,7 +92,8 @@ func (h *handlers) agentConnect(w http.ResponseWriter, r *http.Request) {
 			ID: node.ID, Platform: normalizePlatform(hello.OS), OsVersion: hello.OSVersion,
 		})
 	}
-	_ = h.st.Q().SetNodeStatus(ctx, sqlc.SetNodeStatusParams{ID: node.ID, Status: "online"})
+	// 保护 disabled 终态：被禁用节点重连不自动翻回 online。
+	_ = h.st.Q().SetNodeStatusIfNotDisabled(ctx, sqlc.SetNodeStatusIfNotDisabledParams{ID: node.ID, Status: "online"})
 	_ = h.st.Q().TouchNode(ctx, node.ID)
 
 	conn := &registry.NodeConn{NodeID: node.ID.String(), Cancel: cancel, LastBeat: time.Now()}
@@ -120,8 +121,9 @@ func (h *handlers) agentConnect(w http.ResponseWriter, r *http.Request) {
 		if !h.reg.RemoveIf(node.ID.String(), conn) {
 			return
 		}
-		_ = h.st.Q().SetNodeStatus(context.Background(),
-			sqlc.SetNodeStatusParams{ID: node.ID, Status: "offline"})
+		// 保护 disabled 终态：断连不覆盖管理员设置的 disabled。
+		_ = h.st.Q().SetNodeStatusIfNotDisabled(context.Background(),
+			sqlc.SetNodeStatusIfNotDisabledParams{ID: node.ID, Status: "offline"})
 		_ = h.st.Q().TouchNode(context.Background(), node.ID)
 	}()
 
@@ -178,8 +180,12 @@ func (h *handlers) agentConnect(w http.ResponseWriter, r *http.Request) {
 					"from", ua.From, "to", ua.To, "reason", ua.Reason)
 				if h.st != nil && ua.Event != "" {
 					actx, acancel := context.WithTimeout(context.Background(), auditInsertTimeout)
+					clusterID := node.ClusterID
+					if cur, err := h.st.Q().GetNodeByID(actx, node.ID); err == nil {
+						clusterID = cur.ClusterID
+					}
 					_ = h.st.Q().InsertAuditLog(actx, sqlc.InsertAuditLogParams{
-						ClusterID: pgUUID(node.ClusterID),
+						ClusterID: pgUUID(clusterID),
 						NodeID:    pgUUID(node.ID),
 						Action:    "agent." + ua.Event,
 						Metadata: mustJSON(map[string]string{
@@ -269,11 +275,15 @@ func (h *handlers) readMsg(ctx context.Context, c *websocket.Conn, timeout time.
 // 无 user_id）。必须在取消本连接 ctx 之前完成 DB 操作——逐出在线连接会
 // Cancel 该节点（可能就是本连接）的 handler ctx。
 func (h *handlers) nodeDelete(ctx context.Context, node sqlc.Node) error {
+	clusterID := node.ClusterID
+	if cur, err := h.st.Q().GetNodeByID(ctx, node.ID); err == nil {
+		clusterID = cur.ClusterID
+	}
 	if _, err := h.st.Q().DeleteNode(ctx, node.ID); err != nil {
 		return err
 	}
 	if err := h.st.Q().InsertAuditLog(ctx, sqlc.InsertAuditLogParams{
-		ClusterID: pgtype.UUID{Bytes: node.ClusterID, Valid: true},
+		ClusterID: pgtype.UUID{Bytes: clusterID, Valid: true},
 		NodeID:    pgtype.UUID{Bytes: node.ID, Valid: true},
 		Action:    "node.deregister", Metadata: []byte("{}"),
 	}); err != nil {

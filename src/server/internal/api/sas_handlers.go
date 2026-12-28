@@ -100,9 +100,14 @@ func (h *handlers) nodeSas(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var res proto.SasResult
+	timer := time.NewTimer(sasAckTimeout)
+	defer timer.Stop()
 	select {
 	case res = <-ch:
-	case <-time.After(sasAckTimeout):
+	case <-r.Context().Done():
+		h.sasUnregister(reqID)
+		return
+	case <-timer.C:
 		h.sasUnregister(reqID)
 		h.sasAudit(node, u.ID, reqID, "timeout")
 		respondError(w, proto.Err(504, proto.CodeInternal, "node did not answer sas request in time"))

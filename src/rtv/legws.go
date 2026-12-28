@@ -7,6 +7,7 @@ package rtv
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"sync"
@@ -14,6 +15,10 @@ import (
 
 	"github.com/coder/websocket"
 )
+
+const wsMediaQueueCap = 64
+
+var errWSQueueFull = errors.New("rtv: ws viewer media queue full")
 
 // WSHandler 返回挂到主 HTTP mux 的 /ws 处理器（caddy → xnc-server:8080）。
 func (s *Server) WSHandler() http.HandlerFunc {
@@ -34,19 +39,15 @@ func (s *Server) WSHandler() http.HandlerFunc {
 }
 
 func (s *Server) handleWSSession(binding ViewerBinding, c *websocket.Conn) {
-	v := &wsViewer{id: s.Hub.NextViewerID(), binding: binding, conn: c}
+	v := newWSViewer(s.Hub.NextViewerID(), binding, c)
 	slog.Info("rtv: ws viewer connected", "viewer", v.id, "node", binding.Node)
 
 	cleanup := func() {
 		s.Hub.RemoveViewer(v.Node(), v)
-		c.Close(websocket.StatusNormalClosure, "bye")
+		v.Close()
 	}
 	defer cleanup()
 
-	var m struct {
-		Type string `json:"type"`
-		Role string `json:"role"`
-	}
 	for {
 		typ, data, err := c.Read(context.Background())
 		if err != nil {
@@ -58,6 +59,10 @@ func (s *Server) handleWSSession(binding ViewerBinding, c *websocket.Conn) {
 		}
 		s.Host.Touch(v.Session())
 		s.Hub.TouchViewer(v.Node(), v.Session()) // 持约续约（见 TouchViewer 注释）
+		var m struct {
+			Type string `json:"type"`
+			Role string `json:"role"`
+		}
 		if err := json.Unmarshal(data, &m); err != nil {
 			slog.Warn("rtv: bad ws json", "err", err)
 			continue
@@ -73,17 +78,54 @@ func (s *Server) handleWSSession(binding ViewerBinding, c *websocket.Conn) {
 		default:
 			if h := s.Hub.Host(v.Node()); h != nil {
 				h.forwardToHost(data, v)
+			} else {
+				_ = v.SendControlJSON(mustJSON(map[string]any{"type": "hostOffline", "node": v.Node()}))
 			}
 		}
 	}
 }
 
-// wsViewer WebSocket 适配器（coder/websocket 单写者约束 → 互斥）。
+// wsViewer WebSocket 适配器：媒体帧经有界队列异步写出，防止慢客户端
+// 阻塞 host 扇出协程；写操作统一由 mu 串行化以符合 coder/websocket 约束。
 type wsViewer struct {
-	id      uint64
-	binding ViewerBinding
-	conn    *websocket.Conn
-	mu      sync.Mutex
+	id        uint64
+	binding   ViewerBinding
+	conn      *websocket.Conn
+	mu        sync.Mutex
+	mediaCh   chan []byte
+	done      chan struct{}
+	closeOnce sync.Once
+}
+
+func newWSViewer(id uint64, binding ViewerBinding, conn *websocket.Conn) *wsViewer {
+	v := &wsViewer{
+		id:      id,
+		binding: binding,
+		conn:    conn,
+		mediaCh: make(chan []byte, wsMediaQueueCap),
+		done:    make(chan struct{}),
+	}
+	go v.writeLoop()
+	return v
+}
+
+func (v *wsViewer) writeLoop() {
+	for {
+		select {
+		case <-v.done:
+			return
+		case b := <-v.mediaCh:
+			v.mu.Lock()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			err := v.conn.Write(ctx, websocket.MessageBinary, b)
+			cancel()
+			v.mu.Unlock()
+			if err != nil {
+				v.Close()
+				return
+			}
+		}
+	}
 }
 
 func (v *wsViewer) ID() uint64          { return v.id }
@@ -95,11 +137,15 @@ func (v *wsViewer) Node() string        { return v.binding.Node }
 func (v *wsViewer) Session() string     { return v.binding.Session }
 
 func (v *wsViewer) SendDatagram(b []byte) error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	return v.conn.Write(ctx, websocket.MessageBinary, b)
+	select {
+	case <-v.done:
+		return errWSQueueFull
+	case v.mediaCh <- b:
+		return nil
+	default:
+		// 队列满直接丢弃，避免慢速 TCP 端阻塞整台主机扇出。
+		return errWSQueueFull
+	}
 }
 
 func (v *wsViewer) SendControlJSON(b json.RawMessage) error {
@@ -111,5 +157,8 @@ func (v *wsViewer) SendControlJSON(b json.RawMessage) error {
 }
 
 func (v *wsViewer) Close() {
-	v.conn.Close(websocket.StatusNormalClosure, "bye")
+	v.closeOnce.Do(func() {
+		close(v.done)
+		_ = v.conn.Close(websocket.StatusNormalClosure, "bye")
+	})
 }

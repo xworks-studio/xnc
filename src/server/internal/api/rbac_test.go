@@ -45,7 +45,8 @@ func newRBACFixture(t *testing.T) *rbacFixture {
 		require.Equal(t, 201, resp.StatusCode, "add member "+m.role)
 	}
 
-	nodeID := enrollMachine(t, srv, admin, cluster, "RBAC-F1", "mid-rbac-f1")
+	nodeID, priv := enrollMachineWithKey(t, srv, admin, cluster, "RBAC-F1", "mid-rbac-f1")
+	env.nodes[nodeID] = priv
 	_ = dialControl(t, env, nodeID)
 	return &rbacFixture{
 		env: env, srv: srv, nodeID: nodeID,

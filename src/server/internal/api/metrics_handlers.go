@@ -49,31 +49,47 @@ func (h *handlers) prometheusMetrics(w http.ResponseWriter, _ *http.Request) {
 	fmt.Fprintf(&b, "xnc_relays_online %d\n", len(relays))
 
 	if len(relays) > 0 {
-		fmt.Fprintf(&b, "# HELP xnc_relay_sessions Active desktop host sessions per relay.\n")
-		fmt.Fprintf(&b, "# TYPE xnc_relay_sessions gauge\n")
-		fmt.Fprintf(&b, "# HELP xnc_relay_viewers Active viewers per relay.\n")
-		fmt.Fprintf(&b, "# TYPE xnc_relay_viewers gauge\n")
-		fmt.Fprintf(&b, "# HELP xnc_relay_mbps_out Outbound media bandwidth Mbps per relay.\n")
-		fmt.Fprintf(&b, "# TYPE xnc_relay_mbps_out gauge\n")
-		fmt.Fprintf(&b, "# HELP xnc_relay_probe_fails Consecutive host-leg probe failures per relay.\n")
-		fmt.Fprintf(&b, "# TYPE xnc_relay_probe_fails gauge\n")
-		fmt.Fprintf(&b, "# HELP xnc_relay_clock_drift_ms Observed clock drift in milliseconds per relay.\n")
-		fmt.Fprintf(&b, "# TYPE xnc_relay_clock_drift_ms gauge\n")
-		for _, r := range relays {
+		// 按指标族分组输出，符合 Prometheus 0.0.4 规范（不得在样本间交错不同指标族）。
+		labels := make([]string, len(relays))
+		for i, r := range relays {
 			id, _ := r["id"].(string)
 			region, _ := r["region"].(string)
 			status, _ := r["status"].(string)
-			labels := fmt.Sprintf("relay=%q,region=%q,status=%q", id, region, status)
+			labels[i] = fmt.Sprintf("relay=%q,region=%q,status=%q", id, region, status)
+		}
+		fmt.Fprintf(&b, "# HELP xnc_relay_sessions Active desktop host sessions per relay.\n")
+		fmt.Fprintf(&b, "# TYPE xnc_relay_sessions gauge\n")
+		for i, r := range relays {
 			if st, ok := r["stats"].(proto.RelayStats); ok {
-				fmt.Fprintf(&b, "xnc_relay_sessions{%s} %d\n", labels, st.Sessions)
-				fmt.Fprintf(&b, "xnc_relay_viewers{%s} %d\n", labels, st.Viewers)
-				fmt.Fprintf(&b, "xnc_relay_mbps_out{%s} %.3f\n", labels, st.MbpsOut)
+				fmt.Fprintf(&b, "xnc_relay_sessions{%s} %d\n", labels[i], st.Sessions)
 			}
+		}
+		fmt.Fprintf(&b, "# HELP xnc_relay_viewers Active viewers per relay.\n")
+		fmt.Fprintf(&b, "# TYPE xnc_relay_viewers gauge\n")
+		for i, r := range relays {
+			if st, ok := r["stats"].(proto.RelayStats); ok {
+				fmt.Fprintf(&b, "xnc_relay_viewers{%s} %d\n", labels[i], st.Viewers)
+			}
+		}
+		fmt.Fprintf(&b, "# HELP xnc_relay_mbps_out Outbound media bandwidth Mbps per relay.\n")
+		fmt.Fprintf(&b, "# TYPE xnc_relay_mbps_out gauge\n")
+		for i, r := range relays {
+			if st, ok := r["stats"].(proto.RelayStats); ok {
+				fmt.Fprintf(&b, "xnc_relay_mbps_out{%s} %.3f\n", labels[i], st.MbpsOut)
+			}
+		}
+		fmt.Fprintf(&b, "# HELP xnc_relay_probe_fails Consecutive host-leg probe failures per relay.\n")
+		fmt.Fprintf(&b, "# TYPE xnc_relay_probe_fails gauge\n")
+		for i, r := range relays {
 			if pf, ok := r["probeFails"].(int); ok {
-				fmt.Fprintf(&b, "xnc_relay_probe_fails{%s} %d\n", labels, pf)
+				fmt.Fprintf(&b, "xnc_relay_probe_fails{%s} %d\n", labels[i], pf)
 			}
+		}
+		fmt.Fprintf(&b, "# HELP xnc_relay_clock_drift_ms Observed clock drift in milliseconds per relay.\n")
+		fmt.Fprintf(&b, "# TYPE xnc_relay_clock_drift_ms gauge\n")
+		for i, r := range relays {
 			if cd, ok := r["clockDriftMs"].(int64); ok {
-				fmt.Fprintf(&b, "xnc_relay_clock_drift_ms{%s} %d\n", labels, cd)
+				fmt.Fprintf(&b, "xnc_relay_clock_drift_ms{%s} %d\n", labels[i], cd)
 			}
 		}
 	}

@@ -174,6 +174,8 @@ func (sr *sessionRouter) expireUnjoined(sid string) {
 	agent, clnt := s.agent, s.clnt
 	nodeID := s.nodeID
 	sr.mu.Unlock()
+	// 会话终局写入墓碑，防止 sdata 票据在有效期内被重放。
+	sr.verifier.Kill(nodeID, sid)
 	sr.reportClosed(sid, nodeID, "opening-timeout")
 	if agent != nil {
 		_ = agent.CloseNow()
@@ -184,11 +186,11 @@ func (sr *sessionRouter) expireUnjoined(sid string) {
 }
 
 // pump 帧不透明双向泵（复刻主站 pump.go 语义）。任一方向退出即双侧终局
-// + 表项清理 + RELAY_SESSION_CLOSED 上报（peer-disconnect 对齐主站泵）。
+// + 表项清理 + 墓碑（防 sdata 票据重放）+ RELAY_SESSION_CLOSED 上报。
 // 收线用 CloseNow（无握手——Close 的关闭握手会被不读帧的对端挂起，
 // 卡住终局上报，真机测试踩过）。
 func (sr *sessionRouter) pump(s *dataSession) {
-	done := make(chan struct{})
+	done := make(chan struct{}, 2)
 	go func() {
 		srw(s.agent, s.clnt)
 		done <- struct{}{}
@@ -204,15 +206,18 @@ func (sr *sessionRouter) pump(s *dataSession) {
 			delete(sr.sessions, s.sid)
 		}
 		sr.mu.Unlock()
+		sr.verifier.Kill(s.nodeID, s.sid)
 		sr.reportClosed(s.sid, s.nodeID, "peer-disconnect")
 		_ = s.agent.CloseNow()
 		_ = s.clnt.CloseNow()
 	})
+	<-done // 等待另一方向退出，杜绝 goroutine 与连接对象泄漏
 }
 
-// srw 流式转发 src→dst（text/binary 原样保序）。读不设 ctx 超时（长连
-// 接 idle 合法，终局由对端/上层关腿触发）；写超时防对端僵死挂泵。
+// srw 流式转发 src→dst（text/binary 原样保序）。每方向复用单个 32KB 缓冲，
+// 避免 io.Copy 在每条 WS 帧上重新分配堆缓冲。
 func srw(src, dst *websocket.Conn) {
+	buf := make([]byte, 32*1024)
 	for {
 		typ, r, err := src.Reader(context.Background())
 		if err != nil {
@@ -224,7 +229,7 @@ func srw(src, dst *websocket.Conn) {
 			wcancel()
 			return
 		}
-		if _, err := io.Copy(w, r); err != nil {
+		if _, err := io.CopyBuffer(w, r, buf); err != nil {
 			wcancel()
 			return
 		}
@@ -236,26 +241,38 @@ func srw(src, dst *websocket.Conn) {
 	}
 }
 
-// Kill server 撤销（RELAY_SESSION_KILL）：关双腿（墓碑在 rtv.Server）。
+// Kill server 撤销（RELAY_SESSION_KILL）：
+//   - sid 非空：关闭该会话双腿；
+//   - sid 为空且 nodeID 非空：关闭该节点的全部活跃数据会话。
+//
 // CloseNow（server 已知情，无需握手往返）。
-func (sr *sessionRouter) Kill(sid, reason string) {
+func (sr *sessionRouter) Kill(nodeID, sid, reason string) {
+	var doomed []*dataSession
 	sr.mu.Lock()
-	s, ok := sr.sessions[sid]
-	if ok {
-		delete(sr.sessions, sid)
+	if sid != "" {
+		if s, ok := sr.sessions[sid]; ok {
+			delete(sr.sessions, sid)
+			doomed = append(doomed, s)
+		}
+	} else if nodeID != "" {
+		for id, s := range sr.sessions {
+			if s.nodeID == nodeID {
+				delete(sr.sessions, id)
+				doomed = append(doomed, s)
+			}
+		}
 	}
 	sr.mu.Unlock()
-	if !ok {
-		return
+	for _, s := range doomed {
+		s.closeOnce.Do(func() {
+			if s.agent != nil {
+				_ = s.agent.CloseNow()
+			}
+			if s.clnt != nil {
+				_ = s.clnt.CloseNow()
+			}
+		})
 	}
-	s.closeOnce.Do(func() {
-		if s.agent != nil {
-			_ = s.agent.CloseNow()
-		}
-		if s.clnt != nil {
-			_ = s.clnt.CloseNow()
-		}
-	})
 }
 
 // ActiveSids 在服会话键集（STATS 上报 → server 代 Touch）。

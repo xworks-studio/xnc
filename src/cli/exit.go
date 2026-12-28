@@ -23,16 +23,16 @@ func ExitCode(e *proto.APIError) int {
 		return exitOK
 	}
 	switch e.Code {
-	case proto.CodeUnauthorized, proto.CodeEnrollmentTokenInvalid:
+	case proto.CodeUnauthorized, proto.CodeEnrollmentTokenInvalid, proto.CodeEnrollmentTokenExpired:
 		return exitAuth
-	case proto.CodeForbidden:
+	case proto.CodeForbidden, proto.CodeNodeDisabled:
 		return exitForbid
 	case proto.CodeNodeOffline:
 		return exitOffline
 	case proto.CodeSessionLimited, proto.CodeFileTooLarge, proto.CodeHashMismatch:
 		return exitQuota
 	case proto.CodeClusterNotFound, proto.CodeNodeNotFound, proto.CodeNodeAlreadyEnrolled,
-		proto.CodeMachineIDConflict, proto.CodeFileNotFound:
+		proto.CodeMachineIDConflict, proto.CodeFileNotFound, proto.CodeUserNotFound, proto.CodeSessionNotFound:
 		return exitMissing
 	case "NETWORK":
 		return exitNet

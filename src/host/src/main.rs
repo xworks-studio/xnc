@@ -198,14 +198,20 @@ fn resolve_config(args: &Args) -> Result<RunConfig> {
             .or_else(|| args.node_id.clone())
             .unwrap_or_else(|| "debug-node".into()),
         token: stdin_cfg.token.or_else(|| args.token.clone()).unwrap_or_default(),
-        fps: stdin_cfg.fps.unwrap_or(args.fps),
-        bitrate_kbps: stdin_cfg.bitrate_kbps.unwrap_or(args.bitrate_kbps),
-        fec: stdin_cfg.fec.unwrap_or(args.fec),
-        send_kbps: stdin_cfg.send_kbps.unwrap_or(args.send_kbps),
+        fps: stdin_cfg.fps.unwrap_or(args.fps).clamp(1, 120),
+        bitrate_kbps: stdin_cfg
+            .bitrate_kbps
+            .unwrap_or(args.bitrate_kbps)
+            .clamp(200, 100_000),
+        fec: stdin_cfg.fec.unwrap_or(args.fec).min(60),
+        send_kbps: stdin_cfg
+            .send_kbps
+            .unwrap_or(args.send_kbps)
+            .clamp(500, 200_000),
         log_file: stdin_cfg.log_file.or_else(|| args.log_file.clone()),
         tls_insecure: stdin_cfg.tls_insecure.unwrap_or(args.tls_insecure),
         cert_sha256: stdin_cfg.cert_sha256,
-        display: args.display,
+        display: stdin_cfg.display.unwrap_or(args.display),
         max_w: stdin_cfg.max_width.unwrap_or(args.max_w),
         cursor: args.cursor,
         encoder: args.encoder.clone(),
@@ -392,6 +398,9 @@ fn run_pipeline(
     let mut frame_index: u32 = 0; // 帧号从 0 单调递增（起始值取 MAX 会在 wrap 后令按序定稿的接收端永久失效）
     let mut next_tick = Instant::now();
     let mut prev_viewers: usize = 0;
+    let mut prev_cap: u64 = 0;
+    let mut prev_skip: u64 = 0;
+    let mut prev_cur_only: u64 = 0;
     loop {
         // ---- frame pacing（fps 可被 QoS/setParams 动态调整）----
         let fps = shared.fps.load(Ordering::SeqCst).max(1);
@@ -425,76 +434,90 @@ fn run_pipeline(
 
         // ---- 采集 ----
         let t_cap = Instant::now();
-        let outcome = capturer.next(Duration::from_millis(1))?;
-        match outcome {
+        match capturer.next(Duration::from_millis(1))? {
             CaptureOutcome::Reinit => {
                 anyhow::bail!("display changed -> pipeline restart")
             }
-            CaptureOutcome::NoChange => continue,
+            CaptureOutcome::NoChange => {}
             CaptureOutcome::Frame(bgra) => {
                 // 未连接不编码（省 CPU；rustdesk 无订阅者时不采）
-                if !shared.is_connected() || shared.viewers.load(Ordering::SeqCst) == 0 {
-                    continue;
-                }
-                let cap_ms = t_cap.elapsed().as_secs_f64() * 1000.0;
-                shared.stats.capture_time(cap_ms);
+                if shared.is_connected() && shared.viewers.load(Ordering::SeqCst) > 0 {
+                    let cap_ms = t_cap.elapsed().as_secs_f64() * 1000.0;
+                    shared.stats.capture_time(cap_ms);
 
-                // ---- 按需 IDR（viewer frameLoss / 显式请求）----
-                if shared.idr_requested.swap(false, Ordering::SeqCst) {
-                    if let Err(e) = enc.force_idr() {
-                        tracing::warn!(?e, "force_idr failed");
-                    } else {
-                        shared.stats.idr_forced();
+                    // ---- 按需 IDR（viewer frameLoss / 显式请求）----
+                    if shared.idr_requested.swap(false, Ordering::SeqCst) {
+                        if let Err(e) = enc.force_idr() {
+                            tracing::warn!(?e, "force_idr failed");
+                        } else {
+                            shared.stats.idr_forced();
+                        }
                     }
-                }
-                // 码率热调
-                enc.set_bitrate(shared.bitrate_kbs.load(Ordering::SeqCst));
+                    // 码率热调
+                    enc.set_bitrate(shared.bitrate_kbs.load(Ordering::SeqCst));
 
-                // ---- 编码 ----
-                let t_enc = Instant::now();
-                let frame_in: &[u8] = if (ew, eh) != (w, h) {
-                    // composited 是 DXGI 原生 pitch 的行距缓冲（可能 > w*4，
-                    // 假设紧凑行距会造成行错位——生产实测）。以 len/h 取真实
-                    // 行距喂 ARGBScale。
-                    let pitch = bgra.len() / h.max(1);
-                    scrap::scale_bgra(bgra, pitch, w, h, ew, eh, &mut scale_buf);
-                    &scale_buf
-                } else {
-                    bgra
-                };
-                let packets = enc
-                    .encode_bgra(frame_in, frame_index as i64)
-                    .with_context(|| format!("encode frame {frame_index}"))?;
-                let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
-                shared.stats.encode_time(enc_ms);
-                if packets.iter().any(|p| p.key) {
-                    tracing::debug!(frame = frame_index, "keyframe emitted");
+                    // ---- 编码 ----
+                    let t_enc = Instant::now();
+                    let frame_in: &[u8] = if (ew, eh) != (w, h) {
+                        // composited 是 DXGI 原生 pitch 的行距缓冲（可能 > w*4，
+                        // 假设紧凑行距会造成行错位——生产实测）。以 len/h 取真实
+                        // 行距喂 ARGBScale。
+                        let pitch = bgra.len() / h.max(1);
+                        scrap::scale_bgra(bgra, pitch, w, h, ew, eh, &mut scale_buf);
+                        &scale_buf
+                    } else {
+                        bgra
+                    };
+                    let packets = enc
+                        .encode_bgra(frame_in, frame_index as i64)
+                        .with_context(|| format!("encode frame {frame_index}"))?;
+                    let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+                    shared.stats.encode_time(enc_ms);
+                    if packets.iter().any(|p| p.key) {
+                        tracing::debug!(frame = frame_index, "keyframe emitted");
+                    }
+                    // 单帧可能产出多个包（编码器内部缓存/重排，理论上 CBR 无 B 帧为 1 个）
+                    for (i, p) in packets.iter().enumerate() {
+                        let pkt_frame = frame_index.wrapping_add(i as u32);
+                        let fec = shared.fec_percentage.load(Ordering::SeqCst);
+                        let capture_us = Shared::unix_us();
+                        let media = framing::build_packets(
+                            &p.data, pkt_frame, framing::CODEC_H264, p.key, capture_us, fec,
+                        );
+                        let bytes: u64 = media.iter().map(|x| x.len() as u64).sum();
+                        let shard_count = media.len();
+                        shared.stats.frame_sent(p.key, bytes);
+                        shared.media_send(media);
+                        shared.ctrl_send(ControlMsg(serde_json::json!({
+                            "type": "frameStats",
+                            "frameIndex": pkt_frame,
+                            "captureMs": (cap_ms * 100.0).round() / 100.0,
+                            "encodeMs": (enc_ms * 100.0).round() / 100.0,
+                            "bytes": bytes,
+                            "keyframe": p.key,
+                            "shards": shard_count,
+                            "sentUnixUs": Shared::unix_us(),
+                        })));
+                    }
+                    frame_index = frame_index.wrapping_add(packets.len() as u32);
                 }
-                // 单帧可能产出多个包（编码器内部缓存/重排，理论上 CBR 无 B 帧为 1 个）
-                for (i, p) in packets.iter().enumerate() {
-                    let pkt_frame = frame_index.wrapping_add(i as u32);
-                    let fec = shared.fec_percentage.load(Ordering::SeqCst);
-                    let capture_us = Shared::unix_us();
-                    let media = framing::build_packets(
-                        &p.data, pkt_frame, framing::CODEC_H264, p.key, capture_us, fec,
-                    );
-                    let bytes: u64 = media.iter().map(|x| x.len() as u64).sum();
-                    let shard_count = media.len();
-                    shared.stats.frame_sent(p.key, bytes);
-                    shared.media_send(media);
-                    shared.ctrl_send(ControlMsg(serde_json::json!({
-                        "type": "frameStats",
-                        "frameIndex": pkt_frame,
-                        "captureMs": (cap_ms * 100.0).round() / 100.0,
-                        "encodeMs": (enc_ms * 100.0).round() / 100.0,
-                        "bytes": bytes,
-                        "keyframe": p.key,
-                        "shards": shard_count,
-                        "sentUnixUs": Shared::unix_us(),
-                    })));
-                }
-                frame_index = frame_index.wrapping_add(packets.len() as u32);
             }
+        }
+        // 在 match 结束后释放 capturer 的可变借用再读取累计计数增量。
+        let d_cap = capturer.frames_captured.saturating_sub(prev_cap);
+        let d_skip = capturer.frames_skipped_equal.saturating_sub(prev_skip);
+        let d_cur = capturer.cursor_only_frames.saturating_sub(prev_cur_only);
+        if d_cap > 0 {
+            shared.stats.frames_captured.fetch_add(d_cap, Ordering::Relaxed);
+            prev_cap = capturer.frames_captured;
+        }
+        if d_skip > 0 {
+            shared.stats.frames_skipped_equal.fetch_add(d_skip, Ordering::Relaxed);
+            prev_skip = capturer.frames_skipped_equal;
+        }
+        if d_cur > 0 {
+            shared.stats.cursor_only_frames.fetch_add(d_cur, Ordering::Relaxed);
+            prev_cur_only = capturer.cursor_only_frames;
         }
     }
 }
@@ -502,7 +525,7 @@ fn run_pipeline(
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
+        .unwrap_or_default()
         .as_millis() as u64
 }
 

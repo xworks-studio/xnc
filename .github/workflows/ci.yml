@@ -28,6 +28,7 @@ jobs:
       # rtvload 依赖 quic-go（跨平台，linux 覆盖）。
       - name: test (proto rtv relay server cli shellsmoke tools)
         run: |
+          set -e
           for m in src/proto src/rtv src/relay src/server src/cli src/shellsmoke src/tools/desktopreport src/tools/nalcheck src/tools/rtvload; do
             echo "=== $m ==="
             (cd "$m" && go vet ./... && go test -race ./... )
@@ -73,6 +74,11 @@ jobs:
           cd src/shellhost
           go vet ./...
           go test ./...
+      - name: test uiahost (windows)
+        run: |
+          cd src/uiahost
+          go vet ./...
+          go test ./...
 
   web:
     runs-on: ubuntu-latest
@@ -87,7 +93,7 @@ jobs:
         run: |
           cd src/web
           npm ci
-          npx oxlint
+          npx oxlint --deny-warnings
           npm run test
           npm run build
 
@@ -128,17 +134,17 @@ jobs:
           path: |
             ~/.cargo
             src/host/target
-          key: host-${{ runner.os }}-${{ hashFiles('src/host/Cargo.lock') }}-${{ hashFiles('src/third_party/scrap/**') }}
+          key: host-${{ runner.os }}-${{ hashFiles('src/host/Cargo.lock') }}-${{ hashFiles('src/third_party/scrap/**', 'src/third_party/hwcodec/**') }}
       - name: restore vcpkg binary cache
         uses: actions/cache@v4
         with:
           path: vcpkg-bincache
-          key: vcpkg-bin-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
-      - name: vcpkg install (binary-cached)
+          key: vcpkg-bin-${{ runner.os }}-${{ hashFiles('src/host/vcpkg.json', '.github/workflows/ci.yml') }}
+      - name: vcpkg install (binary-cached manifest)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
-          & C:\vcpkg\vcpkg.exe install --triplet x64-windows-static ffmpeg[amf,avcodec,avformat,core,nvcodec,openh264,qsv,swresample,swscale] libyuv
+          & C:\vcpkg\vcpkg.exe install --triplet x64-windows-static --x-manifest-root=src\host --x-install-root=C:\vcpkg\installed
       - name: cargo test (RS golden vectors + framing)
         working-directory: src/host
         run: cargo test
@@ -165,7 +171,7 @@ jobs:
           path: |
             bin/xnc-core.exe
             bin/xnc-host.exe
-          key: bins-${{ runner.os }}-${{ hashFiles('src/native/**', 'src/host/**', 'src/third_party/scrap/**') }}
+          key: bins-${{ runner.os }}-${{ hashFiles('src/native/**', 'src/host/**', 'src/third_party/scrap/**', 'src/third_party/hwcodec/**') }}
       - name: install Inno Setup
         shell: pwsh
         run: choco install innosetup -y --no-progress

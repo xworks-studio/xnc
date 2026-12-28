@@ -37,7 +37,7 @@ const MAX_PARTS: usize = 64;
 /// 轮询最小间隔（毫秒）。
 const POLL_INTERVAL_MS: u64 = 200;
 
-static WORKER_TX: OnceLock<mpsc::Sender<ClipCmd>> = OnceLock::new();
+static WORKER_TX: OnceLock<mpsc::SyncSender<ClipCmd>> = OnceLock::new();
 /// 自己最近一次写入产生的剪贴板序号（回环抑制）。
 static ANNOUNCED_SEQ: AtomicU32 = AtomicU32::new(0);
 /// 轮询状态（仅采集主线程访问，Mutex 只为 const 初始化）。
@@ -59,7 +59,8 @@ enum ClipCmd {
 
 /// 进程级初始化（main 调用一次；pipeline 重启不重复建）。
 pub fn init(shared: Arc<Shared>) {
-    let (tx, rx) = mpsc::channel();
+    // 有界通道防异常客户端持续发送分块导致内存堆积
+    let (tx, rx) = mpsc::sync_channel(128);
     if WORKER_TX.set(tx).is_err() {
         return;
     }
@@ -82,12 +83,17 @@ pub fn on_viewer_chunk(v: &Value) {
         return;
     };
     let Some(tx) = WORKER_TX.get() else { return };
-    let _ = tx.send(ClipCmd::Chunk {
-        seq,
-        index: index as usize,
-        total: total as usize,
-        text: text.to_string(),
-    });
+    if tx
+        .try_send(ClipCmd::Chunk {
+            seq,
+            index: index as usize,
+            total: total as usize,
+            text: text.to_string(),
+        })
+        .is_err()
+    {
+        tracing::warn!(seq, index, "clipboard worker queue full, dropping chunk");
+    }
 }
 
 /// 采集循环每帧调用（内部限频）。读取远端剪贴板并推送给 viewer。
@@ -103,7 +109,7 @@ pub fn poll(shared: &Shared) {
     if seq == 0 || seq == st.last_seq {
         return;
     }
-    if seq == ANNOUNCED_SEQ.load(Ordering::Relaxed) {
+    if seq == ANNOUNCED_SEQ.load(Ordering::Acquire) {
         st.last_seq = seq; // 自己刚写入：回环抑制，不回播
         return;
     }
@@ -142,12 +148,10 @@ fn worker_loop(rx: mpsc::Receiver<ClipCmd>, shared: Arc<Shared>) {
             ClipCmd::Chunk { seq, index, total, text } => {
                 let Some(full) = asm.push(seq, index, total, &text) else { continue };
                 let (t, _truncated) = truncate_utf8(&full, MAX_TEXT_BYTES);
-                let ok = set_clipboard_text(t);
-                if ok {
-                    ANNOUNCED_SEQ.store(
-                        unsafe { winapi::um::winuser::GetClipboardSequenceNumber() },
-                        Ordering::Relaxed,
-                    );
+                let written_seq = set_clipboard_text(t);
+                let ok = written_seq.is_some();
+                if let Some(new_seq) = written_seq {
+                    ANNOUNCED_SEQ.store(new_seq, Ordering::Release);
                 }
                 // 审计纪律：只回长度与结果，不回内容
                 shared.ctrl_send(ControlMsg(json!({
@@ -300,7 +304,8 @@ fn read_clipboard_text() -> ReadOutcome {
 }
 
 /// 写入剪贴板文本（worker 线程调用，从容重试打开）。
-fn set_clipboard_text(text: &str) -> bool {
+/// 在 CloseClipboard 前读取新序号，避免关锁后被外部写入抢占导致回环抑制失效。
+fn set_clipboard_text(text: &str) -> Option<u32> {
     let mut wchars: Vec<u16> = text.encode_utf16().collect();
     wchars.push(0); // NUL 终止
     let byte_len = wchars.len() * 2;
@@ -314,23 +319,23 @@ fn set_clipboard_text(text: &str) -> bool {
             std::thread::sleep(Duration::from_millis(25));
         }
         if !opened {
-            return false;
+            return None;
         }
-        let ok = (|| {
+        let seq_opt = (|| {
             if winapi::um::winuser::EmptyClipboard() == 0 {
-                return false;
+                return None;
             }
             let h = winapi::um::winbase::GlobalAlloc(
                 winapi::um::winbase::GMEM_MOVEABLE,
                 byte_len,
             );
             if h.is_null() {
-                return false;
+                return None;
             }
             let dst = winapi::um::winbase::GlobalLock(h) as *mut u8;
             if dst.is_null() {
                 winapi::um::winbase::GlobalFree(h);
-                return false;
+                return None;
             }
             std::ptr::copy_nonoverlapping(wchars.as_ptr() as *const u8, dst, byte_len);
             winapi::um::winbase::GlobalUnlock(h);
@@ -341,13 +346,13 @@ fn set_clipboard_text(text: &str) -> bool {
             .is_null()
             {
                 winapi::um::winbase::GlobalFree(h); // 失败：所有权仍在调用方
-                false
+                None
             } else {
-                true // 成功：内存移交系统，勿再释放
+                Some(winapi::um::winuser::GetClipboardSequenceNumber()) // 成功：内存移交系统，勿再释放
             }
         })();
         winapi::um::winuser::CloseClipboard();
-        ok
+        seq_opt
     }
 }
 

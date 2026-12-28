@@ -141,6 +141,10 @@ func (e *engine) snapshot(s proto.CuSnapshot) *proto.CuFrame {
 	truncated := false
 	if scope == "all" {
 		for i := range tree.Apps {
+			if budget <= 0 {
+				truncated = true
+				break
+			}
 			root, trunc, werr := e.backend.walk(tree.Apps[i], &budget, e.register)
 			if werr != nil {
 				// 单窗口失败不毁整张快照:窗口层保留,树缺省。

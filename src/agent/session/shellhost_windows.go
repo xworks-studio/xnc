@@ -82,6 +82,18 @@ func (h *coreShellHost) ensureClient() (*coreclient.Client, error) {
 	return c, nil
 }
 
+// Close 关闭持有的 xnc-core 控制管道连接（重连或退出时防止管道与线程泄漏）。
+func (h *coreShellHost) Close() error {
+	h.mu.Lock()
+	c := h.client
+	h.client = nil
+	h.mu.Unlock()
+	if c != nil {
+		return c.Close()
+	}
+	return nil
+}
+
 // CreateShell 经核心创建 shell 并接入其 pipe。
 func (h *coreShellHost) CreateShell(spec ShellSpec) (ShellProc, error) {
 	profile, ok := profileEnum[spec.Profile]
@@ -181,13 +193,17 @@ func (p *coreShellProc) Kill() error {
 
 func (p *coreShellProc) Close() error { return p.conn.Close() }
 
-// Stream 转发 DataCh(stdout/stderr 标记)为 ShellStream。
+// Stream 转发 DataCh(stdout/stderr 标记)为 ShellStream；监听 Done() 防止写端早退泄漏协程。
 func (p *coreShellProc) Stream() <-chan ShellStream {
 	out := make(chan ShellStream)
 	go func() {
 		defer close(out)
 		for d := range p.conn.DataCh() {
-			out <- ShellStream{Stderr: d.Stream == shellpipe.StreamStderr, Bytes: d.Bytes}
+			select {
+			case out <- ShellStream{Stderr: d.Stream == shellpipe.StreamStderr, Bytes: d.Bytes}:
+			case <-p.conn.Done():
+				return
+			}
 		}
 	}()
 	return out

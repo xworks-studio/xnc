@@ -69,22 +69,25 @@ def main():
     sftp.close()
     print("[relay] binary installed")
 
-    # ② 渲染单元。
-    unit = pathlib.Path(args.unit).read_text(encoding="utf-8")
+    # ② 渲染单元：可选旗标为空时整行剔除（否则空值会让 Go flag 吞掉下一个
+    # 旗标——RELAY2 曾宣告垃圾端点 "--session-port:443"，2026-09-11 踩过）。
+    raw_unit = pathlib.Path(args.unit).read_text(encoding="utf-8")
+    lines = []
+    for line in raw_unit.splitlines():
+        if not args.region and "--region {{REGION}}" in line:
+            continue
+        if not args.session_host and "--session-host {{SESSION_HOST}}" in line:
+            continue
+        lines.append(line)
+    unit = "\n".join(lines) + "\n"
     unit = (unit.replace("{{SERVER_URL}}", args.server)
                 .replace("{{PUBLIC_HOST}}", args.public_host)
                 .replace("{{REGION}}", args.region)
                 .replace("{{ALLOW_ORIGIN}}", args.allow_origin)
                 .replace("{{MAX_SESSIONS}}", args.max_sessions)
                 .replace("{{MAX_MBPS_OUT}}", args.max_mbps_out)
+                .replace("{{SESSION_HOST}}", args.session_host)
                 .replace("{{SESSION_PORT}}", args.session_port))
-    # 空 session-host 时整行移除（空值会让 Go flag 吞掉下一个旗标——
-    # RELAY2 曾宣告垃圾端点 "--session-port:443"，2026-09-11 踩过）。
-    if not args.session_host:
-        unit = unit.replace("  --session-host {{SESSION_HOST}} \
-", "")
-    else:
-        unit = unit.replace("{{SESSION_HOST}}", args.session_host)
     sftp = cli.open_sftp()
     with sftp.open("/etc/systemd/system/xnc-relay.service", "w") as f:
         f.write(unit)

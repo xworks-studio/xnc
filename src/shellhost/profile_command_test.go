@@ -80,20 +80,22 @@ func TestBuildOneshotCommandMatrix(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, []string{`C:\Git\bin\bash.exe`, "-c", "echo hi"}, cmd.Args)
 	})
-	t.Run("bash env prefix", func(t *testing.T) {
+	t.Run("bash env via cmd.Env", func(t *testing.T) {
 		cmd, err := buildOneshotCommand("BASH", `bash`, "echo $K", []string{"K=V"})
 		require.NoError(t, err)
-		assert.Equal(t, []string{"bash", "-c", "export K='V'; echo $K"}, cmd.Args)
+		assert.Equal(t, []string{"bash", "-c", "echo $K"}, cmd.Args)
+		assert.Contains(t, cmd.Env, "K=V")
 	})
 	t.Run("cmd inline", func(t *testing.T) {
 		cmd, err := buildOneshotCommand("CMD", `C:\Windows\System32\cmd.exe`, "echo hi", nil)
 		require.NoError(t, err)
 		assert.Equal(t, []string{`C:\Windows\System32\cmd.exe`, "/c", "echo hi"}, cmd.Args)
 	})
-	t.Run("cmd env prefix", func(t *testing.T) {
+	t.Run("cmd env via cmd.Env", func(t *testing.T) {
 		cmd, err := buildOneshotCommand("CMD", "cmd", "echo %K%", []string{"K=V"})
 		require.NoError(t, err)
-		assert.Equal(t, []string{"cmd", "/c", "set K=V&& echo %K%"}, cmd.Args)
+		assert.Equal(t, []string{"cmd", "/c", "echo %K%"}, cmd.Args)
+		assert.Contains(t, cmd.Env, "K=V")
 	})
 	t.Run("pwsh flags", func(t *testing.T) {
 		cmd, err := buildOneshotCommand("PWSH", `C:\Program Files\PowerShell\7\pwsh.exe`, "echo hi", nil)
@@ -103,18 +105,22 @@ func TestBuildOneshotCommandMatrix(t *testing.T) {
 			"-NoLogo", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "echo hi",
 		}, cmd.Args)
 	})
-	t.Run("powershell env prefix", func(t *testing.T) {
+	t.Run("powershell env via cmd.Env", func(t *testing.T) {
 		cmd, err := buildOneshotCommand("POWERSHELL", "powershell.exe", "echo $env:K", []string{"K=V"})
 		require.NoError(t, err)
 		assert.Equal(t, []string{
 			"powershell.exe", "-NoLogo", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-			"-Command", "$env:K='V'; echo $env:K",
+			"-Command", "echo $env:K",
 		}, cmd.Args)
+		assert.Contains(t, cmd.Env, "K=V")
 	})
 	t.Run("malformed env skipped", func(t *testing.T) {
-		cmd, err := buildOneshotCommand("CMD", "cmd", "echo hi", []string{"NOEQUALS", "K=V"})
+		cmd, err := buildOneshotCommand("CMD", "cmd", "echo hi", []string{"NOEQUALS", "=EMPTYKEY", "K=V"})
 		require.NoError(t, err)
-		assert.Equal(t, []string{"cmd", "/c", "set K=V&& echo hi"}, cmd.Args)
+		assert.Equal(t, []string{"cmd", "/c", "echo hi"}, cmd.Args)
+		assert.Contains(t, cmd.Env, "K=V")
+		assert.NotContains(t, cmd.Env, "NOEQUALS")
+		assert.NotContains(t, cmd.Env, "=EMPTYKEY")
 	})
 	t.Run("unsupported profile refused", func(t *testing.T) {
 		_, err := buildOneshotCommand("zsh", "zsh", "x", nil)

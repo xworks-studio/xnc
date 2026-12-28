@@ -24,6 +24,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -128,6 +129,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("dial: %v", err)
 	}
+	defer wt.CloseWithError(0, "")
 	log.Printf("connected in %dms (status %d)", time.Since(t0).Milliseconds(), resp.StatusCode)
 
 	stream, err := wt.OpenStreamSync(ctx)
@@ -136,7 +138,7 @@ func main() {
 	}
 	helloMsg := map[string]any{"type": "hello", "role": "viewer", "transport": "wt", "codecs": []string{"h264"}, "maxBitrateKbps": 50000, "fps": 60}
 	sendCtrl(stream, helloMsg)
-	gotConfig := false
+	var gotConfig atomic.Bool
 
 	// ---------------- 状态 ----------------
 	var mu sync.Mutex
@@ -218,6 +220,7 @@ func main() {
 
 	// kOf：从收到的头推断每 block 数据 shard 数（记录在同 block 任意包头里）
 	// ---------------- 控制接收 ----------------
+	const maxCtrlFrame = 256 * 1024
 	go func() {
 		var lenBuf [4]byte
 		for {
@@ -225,6 +228,10 @@ func main() {
 				return
 			}
 			n := binary.LittleEndian.Uint32(lenBuf[:])
+			if n == 0 || n > maxCtrlFrame {
+				log.Printf("bad ctrl frame len: %d", n)
+				return
+			}
 			body := make([]byte, n)
 			if _, err := io.ReadFull(stream, body); err != nil {
 				return
@@ -246,7 +253,7 @@ func main() {
 				switch m.Type {
 				case "config":
 					log.Printf("config: %dx%d@%d enc=%s fec=%d%%", m.Width, m.Height, m.Fps, m.Encoder, m.Fec)
-					gotConfig = true
+					gotConfig.Store(true)
 				case "heartbeat":
 					if m.TMs > 0 {
 						rtt := float64(time.Now().UnixMilli()) - m.TMs
@@ -269,7 +276,7 @@ func main() {
 			case <-ctx.Done():
 				return
 			case <-tick.C:
-				if !gotConfig {
+				if !gotConfig.Load() {
 					sendCtrl(stream, helloMsg) // host offline/not yet up: retry
 				}
 				sendCtrl(stream, map[string]any{"type": "heartbeat", "tMs": time.Now().UnixMilli()})
@@ -332,8 +339,8 @@ func main() {
 			mu.Lock()
 			ctr.pkts++
 			ctr.bytes += uint64(len(b))
-			// e2e 样本（首包）
-			if e2e := float64(now.UnixMicro()) - float64(h.captureUs); e2e > 0 && e2e < 60_000 {
+			// e2e 样本（首包，60s = 60_000_000µs）
+			if e2e := float64(now.UnixMicro()) - float64(h.captureUs); e2e > 0 && e2e < 60_000_000 {
 				ctr.e2eSamples = append(ctr.e2eSamples, e2e/1000.0)
 				if len(ctr.e2eSamples) > 4096 {
 					ctr.e2eSamples = ctr.e2eSamples[2048:]
@@ -360,16 +367,23 @@ func main() {
 			}
 			f.blockTotal = max(f.blockTotal, int(h.blockTotal))
 			f.blockK(int(h.blockIdx), int(h.dataShards))
-			// 保存数据 shard（校验包也存 parity 数计数用）
+			// 边界检查防越界切片 panic
+			if int(h.payloadLen) > len(b)-hdrLen {
+				mu.Unlock()
+				continue
+			}
 			payload := make([]byte, h.payloadLen)
-			copy(payload, b[hdrLen:hdrLen+h.payloadLen])
+			copy(payload, b[hdrLen:hdrLen+int(h.payloadLen)])
 			f.shards[int(h.blockIdx)<<16|int(h.shardIndex)] = shard{int(h.blockIdx), int(h.shardIndex), payload}
-			// 帧推进：finalize 所有更早帧
+			// 帧推进：finalize 并清理更早帧，避免 map 无限增长
 			if h.frameIndex > maxFrame {
 				for idx, ff := range frames {
-					if idx < h.frameIndex && !ff.finalized {
-						ff.finalized = true
-						finalize(ff)
+					if idx < h.frameIndex {
+						if !ff.finalized {
+							ff.finalized = true
+							finalize(ff)
+						}
+						delete(frames, idx)
 					}
 				}
 				maxFrame = h.frameIndex
@@ -393,8 +407,9 @@ loop:
 			pkts, bytes := ctr.pkts, ctr.bytes
 			comp, miss, unrec := ctr.complete, ctr.missing, ctr.unrecoverable
 			mu.Unlock()
+			elapsedSec := max(time.Since(t0).Seconds(), 0.001)
 			log.Printf("pkt=%d bytes=%d (%.2f Mbps) frames complete=%d fecOk=%d unrecov=%d",
-				pkts, bytes, float64(bytes*8)/1e6, comp, miss, unrec)
+				pkts, bytes, float64(bytes)*8/(elapsedSec*1e6), comp, miss, unrec)
 		}
 	}
 

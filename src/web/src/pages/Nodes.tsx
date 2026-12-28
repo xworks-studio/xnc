@@ -1,22 +1,18 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { api } from "../api";
-import { useAuth } from "../auth";
+import { useAuth } from "../useAuth";
+import { usePolling } from "../hooks/usePolling";
 import Drawer from "../components/Drawer";
 import KpiCard from "../components/KpiCard";
 import StatusBadge from "../components/StatusBadge";
+import { formatRelativeTime } from "../reltime";
 import type { ClusterDTO, NodeDTO } from "../types";
 
 const REFRESH_MS = 10_000;
 
 function lastSeen(iso: string | null): string {
-  if (!iso) return "never";
-  const ms = Date.now() - Date.parse(iso);
-  if (Number.isNaN(ms)) return "never";
-  if (ms < 60_000) return `${Math.max(1, Math.floor(ms / 1000))}s ago`;
-  if (ms < 3_600_000) return `${Math.floor(ms / 60_000)}m ago`;
-  if (ms < 86_400_000) return `${Math.floor(ms / 3_600_000)}h ago`;
-  return new Date(iso).toLocaleString();
+  return iso ? formatRelativeTime(iso) : "never";
 }
 
 /**
@@ -41,8 +37,8 @@ export default function Nodes() {
   const [platformFilter, setPlatformFilter] = useState<"" | "windows" | "linux">("");
   const [statusFilter, setStatusFilter] = useState<"" | NodeDTO["status"]>("");
 
-  // 右侧 Manage 抽屉状态
-  const [target, setTarget] = useState<NodeDTO | null>(null);
+  // 右侧 Manage 抽屉状态（只存 ID，target 从最新 nodes 列表派生避免陈旧）
+  const [targetId, setTargetId] = useState<string | null>(null);
   const [nameValue, setNameValue] = useState("");
   const [moveTarget, setMoveTarget] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -50,32 +46,40 @@ export default function Nodes() {
   const [dialogError, setDialogError] = useState<string | null>(null);
   const [dialogNotice, setDialogNotice] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
-    try {
-      const qs = cluster ? `?clusterId=${encodeURIComponent(cluster)}` : "";
-      setNodes(await api<NodeDTO[]>(`/api/nodes${qs}`));
-      setError(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "failed to load nodes");
-    }
-  }, [cluster]);
+  const load = useCallback(
+    async (signal?: AbortSignal) => {
+      try {
+        const qs = cluster ? `?clusterId=${encodeURIComponent(cluster)}` : "";
+        const data = await api<NodeDTO[]>(`/api/nodes${qs}`, { signal });
+        if (signal?.aborted) return;
+        setNodes(data);
+        setError(null);
+      } catch (err) {
+        if (signal?.aborted) return;
+        setError(err instanceof Error ? err.message : "failed to load nodes");
+      }
+    },
+    [cluster],
+  );
+
+  usePolling((signal) => load(signal), REFRESH_MS, cluster);
 
   useEffect(() => {
-    const init = window.setTimeout(() => void load(), 0);
-    const timer = window.setInterval(() => void load(), REFRESH_MS);
-    return () => {
-      window.clearTimeout(init);
-      window.clearInterval(timer);
-    };
-  }, [load]);
-
-  useEffect(() => {
-    api<ClusterDTO[]>("/api/clusters")
-      .then(setClusters)
+    const ac = new AbortController();
+    api<ClusterDTO[]>("/api/clusters", { signal: ac.signal })
+      .then((data) => {
+        if (!ac.signal.aborted) setClusters(data);
+      })
       .catch(() => {
         /* 集群下拉为空时表格仍正常渲染 */
       });
+    return () => ac.abort();
   }, []);
+
+  const target = useMemo(
+    () => (targetId && nodes ? (nodes.find((n) => n.id === targetId) ?? null) : null),
+    [targetId, nodes],
+  );
 
   const fleetStats = useMemo(() => {
     const list = nodes ?? [];
@@ -162,17 +166,12 @@ export default function Nodes() {
   }
 
   function openManage(n: NodeDTO) {
-    setTarget(n);
+    setTargetId(n.id);
     setNameValue(n.name);
     setMoveTarget("");
     setConfirmDelete(false);
     setDialogError(null);
     setDialogNotice(null);
-  }
-
-  async function refreshAndSync(updated: Partial<NodeDTO>) {
-    await load();
-    setTarget((t) => (t ? { ...t, ...updated } : t));
   }
 
   async function onRename(e: FormEvent) {
@@ -182,12 +181,12 @@ export default function Nodes() {
     setDialogError(null);
     setDialogNotice(null);
     try {
-      const resp = await api<{ name: string }>(`/api/nodes/${target.id}`, {
+      await api<{ name: string }>(`/api/nodes/${target.id}`, {
         method: "PATCH",
         body: JSON.stringify({ name: nameValue }),
       });
       setDialogNotice("Name saved");
-      await refreshAndSync({ name: resp.name });
+      await load();
     } catch (err) {
       setDialogError(err instanceof Error ? err.message : "failed to rename node");
     } finally {
@@ -204,9 +203,7 @@ export default function Nodes() {
     try {
       await api(`/api/nodes/${target.id}/${action}`, { method: "POST" });
       setDialogNotice(action === "disable" ? "Node disabled" : "Node re-enabled");
-      await refreshAndSync({
-        status: action === "disable" ? "disabled" : "offline",
-      });
+      await load();
     } catch (err) {
       setDialogError(err instanceof Error ? err.message : "request failed");
     } finally {
@@ -231,7 +228,7 @@ export default function Nodes() {
           : `Moved to ${dest?.name ?? moveTarget}`,
       );
       setMoveTarget("");
-      await refreshAndSync({ cluster: dest?.name ?? target.cluster, name: resp.name });
+      await load();
     } catch (err) {
       setDialogError(err instanceof Error ? err.message : "failed to move node");
     } finally {
@@ -246,7 +243,7 @@ export default function Nodes() {
     try {
       await api(`/api/nodes/${target.id}`, { method: "DELETE" });
       setNotice(`Node ${target.name} deleted`);
-      setTarget(null);
+      setTargetId(null);
       await load();
     } catch (err) {
       setDialogError(err instanceof Error ? err.message : "failed to delete node");
@@ -446,7 +443,7 @@ export default function Nodes() {
 
       {/* Slide-over Manage Node Drawer */}
       {target && (
-        <Drawer title={`Manage · ${target.name}`} onClose={() => setTarget(null)}>
+        <Drawer title={`Manage · ${target.name}`} onClose={() => setTargetId(null)}>
           <div className="manage-head">
             <span className="user-email">{target.name}</span>
             <StatusBadge status={target.status} />
@@ -456,7 +453,7 @@ export default function Nodes() {
           </div>
 
           <div className="btn-row">
-            <Link to={`/nodes/${target.id}`} className="btn small" onClick={() => setTarget(null)}>
+            <Link to={`/nodes/${target.id}`} className="btn small" onClick={() => setTargetId(null)}>
               Open Workspace
             </Link>
             {target.status === "online" && (
@@ -464,7 +461,7 @@ export default function Nodes() {
                 <Link
                   to={`/terminal/${target.id}`}
                   className="btn secondary small"
-                  onClick={() => setTarget(null)}
+                  onClick={() => setTargetId(null)}
                 >
                   Terminal
                 </Link>
@@ -472,7 +469,7 @@ export default function Nodes() {
                   <Link
                     to={`/desktop/${target.id}`}
                     className="btn secondary small"
-                    onClick={() => setTarget(null)}
+                    onClick={() => setTargetId(null)}
                   >
                     Live Desktop
                   </Link>

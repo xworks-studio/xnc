@@ -31,9 +31,10 @@ import (
 const (
 	defAPIBase       = "https://api.github.com"
 	maxInstallerByte = 128 << 20 // 与 admin 上传路径同限（api.maxUploadBytes）
-	// setupArtifactName 入库制品名，与 api.setupArtifactName 一致——
+	// setupArtifactName / linuxArtifactName 入库制品名，与 api 约定一致——
 	// /installer、/installer.json 按此名取制品。
 	setupArtifactName = "setup.exe"
+	linuxArtifactName = "xnc-linux-amd64.tar.gz"
 	listPageSize      = 30
 	apiTimeout        = 20 * time.Second
 	downloadTimeout   = 10 * time.Minute
@@ -114,7 +115,7 @@ func (s *Syncer) tick(ctx context.Context) {
 }
 
 func (s *Syncer) syncOnce(ctx context.Context) error {
-	rels, changed, err := s.listReleases(ctx)
+	rels, changed, newETag, err := s.listReleases(ctx)
 	if err != nil {
 		return err
 	}
@@ -139,28 +140,33 @@ func (s *Syncer) syncOnce(ctx context.Context) error {
 			latest[ch] = r
 		}
 	}
+	allOK := true
 	for _, ch := range []string{"stable", "dev"} { // 固定顺序，日志稳定
 		r, ok := latest[ch]
 		if !ok {
 			continue
 		}
 		if err := s.syncRelease(ctx, ch, r); err != nil {
-			// 单频道失败不拖累另一频道；下一轮重试。
+			allOK = false
+			// 单频道失败不拖累另一频道；暂不推进 ETag 以确保下轮重试。
 			s.log.Error("installer sync release", "channel", ch, "tag", r.TagName, "err", err)
 		}
+	}
+	if allOK && newETag != "" {
+		s.etag = newETag
 	}
 	return nil
 }
 
 // listReleases — GET /repos/{repo}/releases（覆盖 stable+prerelease，一次
 // 调用两频道共用）。携带 If-None-Match：304 时 GitHub 不计限额。
-func (s *Syncer) listReleases(ctx context.Context) ([]ghRelease, bool, error) {
+func (s *Syncer) listReleases(ctx context.Context) ([]ghRelease, bool, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, apiTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
 		s.apiBase+"/repos/"+s.repo+"/releases?per_page="+fmt.Sprint(listPageSize), nil)
 	if err != nil {
-		return nil, false, err
+		return nil, false, "", err
 	}
 	s.prepare(req)
 	if s.etag != "" {
@@ -168,63 +174,106 @@ func (s *Syncer) listReleases(ctx context.Context) ([]ghRelease, bool, error) {
 	}
 	resp, err := s.hc.Do(req)
 	if err != nil {
-		return nil, false, err
+		return nil, false, "", err
 	}
 	defer resp.Body.Close()
 	switch {
 	case resp.StatusCode == http.StatusNotModified:
-		return nil, false, nil
+		return nil, false, "", nil
 	case resp.StatusCode != http.StatusOK:
-		return nil, false, fmt.Errorf("list releases: %s", resp.Status)
+		return nil, false, "", fmt.Errorf("list releases: %s", resp.Status)
 	}
 	var rels []ghRelease
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&rels); err != nil {
-		return nil, false, fmt.Errorf("decode releases: %w", err)
+		return nil, false, "", fmt.Errorf("decode releases: %w", err)
 	}
-	s.etag = resp.Header.Get("ETag")
-	return rels, true, nil
+	return rels, true, resp.Header.Get("ETag"), nil
 }
 
-// syncRelease — 单频道最新一条：本地已有（release 行 + setup 制品俱在）
-// 则跳过（幂等 + 免下载快路径）；否则下载校验后事务入库。release 行在
-// 而制品缺席（历史直传路径可能留下的半截行）会触发重新拉取补全（自愈）。
+// syncRelease — 单频道最新一条：本地已有（setup.exe 俱在，且远端若含 Linux
+// tarball 则 Linux 制品也俱在）则跳过（幂等 + 免下载快路径）；否则仅拉取缺失
+// 制品、强校验魔数与 sha256 后单事务入库（支持双平台原子可见与 Linux 回填）。
 func (s *Syncer) syncRelease(ctx context.Context, channel string, r ghRelease) error {
 	version := strings.TrimPrefix(r.TagName, "v")
+	var hasWin, hasLin bool
 	if existing, err := s.st.Q().GetReleaseByVersion(ctx, version); err == nil {
-		if _, aerr := s.st.Q().GetArtifact(ctx, sqlc.GetArtifactParams{
+		if _, aerr := s.st.Q().GetArtifactMeta(ctx, sqlc.GetArtifactMetaParams{
 			ReleaseID: existing.ID, Name: setupArtifactName,
 		}); aerr == nil {
-			return nil
+			hasWin = true
+		}
+		if _, aerr := s.st.Q().GetArtifactMeta(ctx, sqlc.GetArtifactMetaParams{
+			ReleaseID: existing.ID, Name: linuxArtifactName,
+		}); aerr == nil {
+			hasLin = true
 		}
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return fmt.Errorf("lookup release %s: %w", version, err)
 	}
 
-	exe := findInstallerAsset(r.Assets, version)
-	if exe == nil {
-		return fmt.Errorf("no XNC-Installer*-%s.exe asset", version)
-	}
-	sidecar := findAsset(r.Assets, exe.Name+".sha256")
-	if sidecar == nil {
-		return fmt.Errorf("no sha256 sidecar for %s", exe.Name)
-	}
-	want, err := s.fetchSum(ctx, sidecar.BrowserDownloadURL)
-	if err != nil {
-		return err
-	}
-	data, err := s.fetchInstaller(ctx, exe)
-	if err != nil {
-		return err
-	}
-	if len(data) < 2 || data[0] != 'M' || data[1] != 'Z' {
-		return fmt.Errorf("downloaded %s is not a Windows executable (MZ)", exe.Name)
-	}
-	sum := sha256.Sum256(data)
-	if got := hex.EncodeToString(sum[:]); got != want {
-		return fmt.Errorf("sha256 mismatch for %s: got %s want %s", exe.Name, got, want)
+	linAsset := findLinuxAsset(r.Assets, version)
+	if hasWin && (linAsset == nil || hasLin) {
+		return nil
 	}
 
-	// 事务落地：release 行与制品原子可见——半截提交会让
+	type pendingArt struct {
+		name string
+		sha  string
+		data []byte
+	}
+	var pending []pendingArt
+
+	if !hasWin {
+		exe := findInstallerAsset(r.Assets, version)
+		if exe == nil {
+			return fmt.Errorf("no XNC-Installer*-%s.exe asset", version)
+		}
+		sidecar := findAsset(r.Assets, exe.Name+".sha256")
+		if sidecar == nil {
+			return fmt.Errorf("no sha256 sidecar for %s", exe.Name)
+		}
+		want, err := s.fetchSum(ctx, sidecar.BrowserDownloadURL)
+		if err != nil {
+			return err
+		}
+		data, err := s.fetchInstaller(ctx, exe)
+		if err != nil {
+			return err
+		}
+		if len(data) < 2 || data[0] != 'M' || data[1] != 'Z' {
+			return fmt.Errorf("downloaded %s is not a Windows executable (MZ)", exe.Name)
+		}
+		sum := sha256.Sum256(data)
+		if got := hex.EncodeToString(sum[:]); got != want {
+			return fmt.Errorf("sha256 mismatch for %s: got %s want %s", exe.Name, got, want)
+		}
+		pending = append(pending, pendingArt{name: setupArtifactName, sha: want, data: data})
+	}
+
+	if linAsset != nil && !hasLin {
+		sidecar := findAsset(r.Assets, linAsset.Name+".sha256")
+		if sidecar == nil {
+			return fmt.Errorf("no sha256 sidecar for %s", linAsset.Name)
+		}
+		want, err := s.fetchSum(ctx, sidecar.BrowserDownloadURL)
+		if err != nil {
+			return err
+		}
+		data, err := s.fetchInstaller(ctx, linAsset)
+		if err != nil {
+			return err
+		}
+		if len(data) < 2 || data[0] != 0x1f || data[1] != 0x8b {
+			return fmt.Errorf("downloaded %s is not a gzip tarball", linAsset.Name)
+		}
+		sum := sha256.Sum256(data)
+		if got := hex.EncodeToString(sum[:]); got != want {
+			return fmt.Errorf("sha256 mismatch for %s: got %s want %s", linAsset.Name, got, want)
+		}
+		pending = append(pending, pendingArt{name: linuxArtifactName, sha: want, data: data})
+	}
+
+	// 事务落地：release 行与本次全部新制品原子可见——半截提交会让
 	// GetLatestReleaseByChannel 命中无制品行，/installer 404。
 	tx, err := s.st.Pool().Begin(ctx)
 	if err != nil {
@@ -238,17 +287,21 @@ func (s *Syncer) syncRelease(ctx context.Context, channel string, r ghRelease) e
 	if err != nil {
 		return fmt.Errorf("create release: %w", err)
 	}
-	if err := q.PutArtifact(ctx, sqlc.PutArtifactParams{
-		ReleaseID: rel.ID, Name: setupArtifactName,
-		Sha256: want, Size: int64(len(data)), Data: data,
-	}); err != nil {
-		return fmt.Errorf("store setup: %w", err)
+	for _, a := range pending {
+		if err := q.PutArtifact(ctx, sqlc.PutArtifactParams{
+			ReleaseID: rel.ID, Name: a.name,
+			Sha256: a.sha, Size: int64(len(a.data)), Data: a.data,
+		}); err != nil {
+			return fmt.Errorf("store %s: %w", a.name, err)
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit: %w", err)
 	}
-	s.log.Info("installer synced", "channel", channel, "version", version,
-		"sha256", want[:12], "size", len(data))
+	for _, a := range pending {
+		s.log.Info("installer synced", "channel", channel, "version", version,
+			"artifact", a.name, "sha256", a.sha[:12], "size", len(a.data))
+	}
 	return nil
 }
 
@@ -259,6 +312,17 @@ func findInstallerAsset(assets []ghAsset, version string) *ghAsset {
 	for i := range assets {
 		n := assets[i].Name
 		if strings.HasPrefix(n, "XNC-Installer") && strings.HasSuffix(n, "-"+version+".exe") {
+			return &assets[i]
+		}
+	}
+	return nil
+}
+
+// findLinuxAsset — 精确匹配 deploy/build-linux.ps1 产出的 xnc-linux-amd64-<version>.tar.gz。
+func findLinuxAsset(assets []ghAsset, version string) *ghAsset {
+	want := "xnc-linux-amd64-" + version + ".tar.gz"
+	for i := range assets {
+		if assets[i].Name == want {
 			return &assets[i]
 		}
 	}

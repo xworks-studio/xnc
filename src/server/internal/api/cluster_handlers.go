@@ -49,9 +49,9 @@ func (h *handlers) getCluster(w http.ResponseWriter, r *http.Request) {
 		respondError(w, proto.Err(404, proto.CodeClusterNotFound, "cluster not found"))
 		return
 	}
-	members, err := h.st.Q().ListMembers(r.Context(), c.ID)
+	memberCount, err := h.st.Q().CountClusterMembers(r.Context(), c.ID)
 	if err != nil {
-		respondError(w, proto.Err(500, proto.CodeInternal, "list members"))
+		respondError(w, proto.Err(500, proto.CodeInternal, "count members"))
 		return
 	}
 	nodes, err := h.st.Q().CountNodesInCluster(r.Context(), c.ID)
@@ -61,7 +61,7 @@ func (h *handlers) getCluster(w http.ResponseWriter, r *http.Request) {
 	}
 	respondJSON(w, 200, map[string]any{
 		"id": c.ID, "name": c.Name, "personal": c.Personal,
-		"memberCount": len(members), "nodeCount": nodes,
+		"memberCount": memberCount, "nodeCount": nodes,
 	})
 }
 
@@ -111,13 +111,26 @@ func (h *handlers) createCluster(w http.ResponseWriter, r *http.Request) {
 		respondError(w, proto.Err(400, proto.CodeInternal, "name required"))
 		return
 	}
-	// 每用户限额（我任 owner 的存活 cluster）：防刷。个人默认 cluster 计入。
-	if n, err := h.st.Q().CountOwnedLiveClusters(r.Context(), u.ID); err == nil &&
-		int(n) >= h.clusterLimit() {
+	tx, err := h.st.Pool().Begin(r.Context())
+	if err != nil {
+		respondError(w, proto.Err(500, proto.CodeInternal, "tx"))
+		return
+	}
+	defer tx.Rollback(r.Context()) //nolint:errcheck
+	if _, err := tx.Exec(r.Context(),
+		`SELECT pg_advisory_xact_lock(hashtextextended('cluster_limit:' || $1::text, 0))`, u.ID); err != nil {
+		respondError(w, proto.Err(500, proto.CodeInternal, "lock"))
+		return
+	}
+	q := sqlc.New(tx)
+	if n, err := q.CountOwnedLiveClusters(r.Context(), u.ID); err != nil {
+		respondError(w, proto.Err(500, proto.CodeInternal, "count clusters"))
+		return
+	} else if int(n) >= h.clusterLimit() {
 		respondError(w, proto.Err(400, proto.CodeInternal, "cluster limit reached"))
 		return
 	}
-	c, err := h.st.Q().CreateCluster(r.Context(), sqlc.CreateClusterParams{
+	c, err := q.CreateCluster(r.Context(), sqlc.CreateClusterParams{
 		ID: uuid.New(), Name: req.Name, OwnerID: u.ID, Personal: false,
 	})
 	if err != nil {
@@ -129,10 +142,14 @@ func (h *handlers) createCluster(w http.ResponseWriter, r *http.Request) {
 		respondError(w, proto.Err(500, proto.CodeInternal, "create cluster"))
 		return
 	}
-	if err := h.st.Q().AddMembership(r.Context(), sqlc.AddMembershipParams{
+	if err := q.AddMembership(r.Context(), sqlc.AddMembershipParams{
 		ClusterID: c.ID, UserID: u.ID, Role: "owner",
 	}); err != nil {
 		respondError(w, proto.Err(500, proto.CodeInternal, "membership"))
+		return
+	}
+	if err := tx.Commit(r.Context()); err != nil {
+		respondError(w, proto.Err(500, proto.CodeInternal, "commit"))
 		return
 	}
 	respondJSON(w, 201, map[string]any{"id": c.ID, "name": c.Name, "personal": false})

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/tls"
 	"log/slog"
 	"net/http"
@@ -45,10 +46,27 @@ type handlers struct {
 	enrollIPLimit   *ratelimit.Limiter
 }
 
-// Close 停止 handler 的后台 worker（RTV 中继随进程生命周期，无独立停止面）。
+// Close 停止 handler 的后台 worker（内嵌 RTV 监听腿等）。
 // 生产经 NewApp().Close() 在 cmd/xnc-server/main.go 优雅停机时调用。
 func (h *handlers) Close() error {
+	if h.rtv != nil {
+		return h.rtv.Close(context.Background())
+	}
 	return nil
+}
+
+// defaultJSONBodyLimit 为普通 JSON API 设置 64 KiB 请求体上限，防止无界缓冲。
+const defaultJSONBodyLimit = 64 << 10
+
+func maxBodyMiddleware(limit int64) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Body != nil && r.Method != http.MethodGet && r.Method != http.MethodHead {
+				r.Body = http.MaxBytesReader(w, r.Body, limit)
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
 }
 
 // App 生产入口的应用句柄：内嵌 http.Handler（router），并携带停止后台 worker
@@ -186,6 +204,7 @@ func newRouterWithSession(st *db.Store, cfg config.Config, reg *registry.Registr
 	r.Get("/metrics", h.prometheusMetrics)
 
 	r.Route("/api/auth", func(ar chi.Router) {
+		ar.Use(maxBodyMiddleware(defaultJSONBodyLimit))
 		ar.Post("/login", h.login)
 		ar.Group(func(g chi.Router) {
 			g.Use(auth.Middleware(cfg.JWTSecret, st))
@@ -198,6 +217,7 @@ func newRouterWithSession(st *db.Store, cfg config.Config, reg *registry.Registr
 
 	r.Route("/api/clusters", func(cr chi.Router) {
 		cr.Use(auth.Middleware(cfg.JWTSecret, st))
+		cr.Use(maxBodyMiddleware(defaultJSONBodyLimit))
 		cr.Get("/", h.listClusters)
 		cr.Post("/", h.createCluster)
 		// 详情：任一成员（非成员 404）；改名：owner-only
@@ -209,11 +229,11 @@ func newRouterWithSession(st *db.Store, cfg config.Config, reg *registry.Registr
 		cr.Post("/{id}/nodes/register", h.userRegisterNode)
 	})
 
-	// 用户管理：无自注册，仅 admin（users.is_admin，0005 起显式列）可创建/
-	// 列出/修改（display_name、is_admin 授撤、管理员重置密码）/删除（0006，
-	// 最后 admin 与名下节点保护）。
+	// 用户管理：无自注册，仅平台 admin（auth.RequireAdmin 统一强制）。
 	r.Route("/api/users", func(ur chi.Router) {
 		ur.Use(auth.Middleware(cfg.JWTSecret, st))
+		ur.Use(auth.RequireAdmin)
+		ur.Use(maxBodyMiddleware(defaultJSONBodyLimit))
 		ur.Post("/", h.createUser)
 		ur.Get("/", h.listUsers)
 		ur.Patch("/{id}", h.updateUser)
@@ -221,31 +241,35 @@ func newRouterWithSession(st *db.Store, cfg config.Config, reg *registry.Registr
 		ur.Post("/{id}/revoke-sessions", h.adminRevokeUserSessions)
 	})
 
-	// RTV 中继观测面（管理端；原 MVP /statsz 的收权版本）。
+	// RTV 中继观测面（admin-only：含拓扑与活跃会话 ID）。
 	r.Route("/api/rtv", func(tr chi.Router) {
 		tr.Use(auth.Middleware(cfg.JWTSecret, st))
+		tr.Use(auth.RequireAdmin)
 		tr.Get("/stats", h.rtvStats)
 	})
 
-	// 审计查询：admin-only，可选过滤 + 分页（handler 内判定）。
+	// 审计查询：admin-only，可选过滤 + 分页。
 	r.Route("/api/audit", func(ar chi.Router) {
 		ar.Use(auth.Middleware(cfg.JWTSecret, st))
+		ar.Use(auth.RequireAdmin)
 		ar.Get("/", h.listAudit)
 	})
 
 	r.Route("/api/clusters/{id}/enrollment-tokens", func(tr chi.Router) {
 		tr.Use(auth.Middleware(cfg.JWTSecret, st))
+		tr.Use(maxBodyMiddleware(defaultJSONBodyLimit))
 		tr.Post("/", h.createEnrollToken)
 	})
 	// membership 管理：列表任一成员可用；增删/改角色仅 owner（handler 内判定）。
 	r.Route("/api/clusters/{id}/members", func(mr chi.Router) {
 		mr.Use(auth.Middleware(cfg.JWTSecret, st))
+		mr.Use(maxBodyMiddleware(defaultJSONBodyLimit))
 		mr.Get("/", h.listMembers)
 		mr.Post("/", h.addMember)
 		mr.Patch("/{userId}", h.updateMemberRole)
 		mr.Delete("/{userId}", h.removeMember)
 	})
-	r.Post("/api/agent/enroll", h.agentEnroll)
+	r.With(maxBodyMiddleware(defaultJSONBodyLimit)).Post("/api/agent/enroll", h.agentEnroll)
 	r.Get("/api/agent/connect", h.agentConnect)
 	// 会话 WS（两侧均 token 即凭证，不走 JWT）
 	r.Get("/api/session/{id}", h.clientSessionWS)
@@ -258,18 +282,16 @@ func newRouterWithSession(st *db.Store, cfg config.Config, reg *registry.Registr
 	// relay 控制连接（公开：身份凭据 = 注册公钥挑战-应答，无 JWT）
 	r.Get("/api/relay/connect", h.pool.Handler())
 
-	// 自更新管理面（admin：部署流水线上传制品 + 灰度 pin/强制下发）
+	// 自更新管理面（admin-only 统一由 RequireAdmin 中间件把关）。
 	r.Route("/api/admin", func(ar chi.Router) {
 		ar.Use(auth.Middleware(cfg.JWTSecret, st))
-		ar.Post("/releases", h.adminUploadRelease)
+		ar.Use(auth.RequireAdmin)
+		ar.Post("/releases", h.adminUploadRelease) // 保留 128 MiB multipart 上限
 		ar.Get("/releases", h.adminListReleases)
 		ar.Delete("/releases/{id}", h.adminDeleteRelease)
-		ar.Post("/rollout", h.adminRollout)
-		// relay 池管理（relay-plane）：列出/状态流转（审批 pending → active
-		// 等；admin = users.is_admin，与 releases 同判定）。
+		ar.With(maxBodyMiddleware(defaultJSONBodyLimit)).Post("/rollout", h.adminRollout)
 		ar.Get("/relays", h.adminListRelays)
-		ar.Patch("/relays/{id}", h.adminSetRelayStatus)
-		// 活跃会话观测与一键强杀（admin-only）。
+		ar.With(maxBodyMiddleware(defaultJSONBodyLimit)).Patch("/relays/{id}", h.adminSetRelayStatus)
 		ar.Get("/sessions", h.adminListSessions)
 		ar.Delete("/sessions/{id}", h.adminKillSession)
 	})
@@ -298,36 +320,28 @@ func newRouterWithSession(st *db.Store, cfg config.Config, reg *registry.Registr
 		nr.Get("/", h.listNodes)
 		nr.Get("/{id}", h.getNode)
 		// 节点改名（0006 后管理弹窗）：owner-only，cluster 内重名 409
-		nr.Patch("/{id}", h.renameNode)
-		// exec：鉴权 + membership 通过后创建会话并下发 SESSION_OPEN，202 异步语义
+		nr.With(maxBodyMiddleware(defaultJSONBodyLimit)).Patch("/{id}", h.renameNode)
+		// exec：鉴权 + membership 通过后创建会话并下发 SESSION_OPEN，202 异步语义（自行执行 512KB 上限）
 		nr.Post("/{id}/exec", h.execStart)
 		// shell：同一会话创建路径（startSession），kind=shell，ConPTY 交互式终端
-		nr.Post("/{id}/shell", h.shellStart)
+		nr.With(maxBodyMiddleware(defaultJSONBodyLimit)).Post("/{id}/shell", h.shellStart)
 		// file：上传（path+size+sha256）/下载（path）会话，kind=file，startSession 路径
-		nr.Post("/{id}/files/upload", h.fileUpload)
-		nr.Post("/{id}/files/download", h.fileDownload)
+		nr.With(maxBodyMiddleware(defaultJSONBodyLimit)).Post("/{id}/files/upload", h.fileUpload)
+		nr.With(maxBodyMiddleware(defaultJSONBodyLimit)).Post("/{id}/files/download", h.fileDownload)
 		// tunnel：RDP 等端口隧道，kind=tunnel，白名单 target 解析 host/port
-		nr.Post("/{id}/tunnel", h.tunnelStart)
-		// computer-use（2026-11-13 原生设计）：UIA 语义面会话，kind=
-		// computer-use，startSession 路径（RBAC operator+，relay sdata
-		// 双腿，帧不透明）；每节点并发上限 + shell 同款 idle 治理
-		nr.Post("/{id}/computer-use", h.cuStart)
-		// screen 会话已随 RTV 重构退役（2026-09-08）：旧 CLI 报退役提示，
-		// 端点不再提供——流式观看走 /desktop，快照恢复列后续 PATCH。
-		// desktop：实时桌面会话（RTV 中继），startSession 路径；
-		// XNC_RTV_ENDPOINT 未配置 → 503 RTV_UNCONFIGURED，每节点并发上限 + idle 治理
-		nr.Post("/{id}/desktop", h.desktopStart)
-		// SAS：web 工具栏"发送 Ctrl+Alt+Del"（2026-09-17 安全桌面交互），
-		// RBAC operator+；SAS_RESULT 回执关联见 sas_handlers.go
-		nr.Post("/{id}/desktop/sas", h.nodeSas)
+		nr.With(maxBodyMiddleware(defaultJSONBodyLimit)).Post("/{id}/tunnel", h.tunnelStart)
+		// computer-use（2026-11-13 原生设计）：UIA 语义面会话
+		nr.With(maxBodyMiddleware(defaultJSONBodyLimit)).Post("/{id}/computer-use", h.cuStart)
+		// desktop：实时桌面会话（RTV 中继）
+		nr.With(maxBodyMiddleware(defaultJSONBodyLimit)).Post("/{id}/desktop", h.desktopStart)
+		// SAS：web 工具栏"发送 Ctrl+Alt+Del"
+		nr.With(maxBodyMiddleware(defaultJSONBodyLimit)).Post("/{id}/desktop/sas", h.nodeSas)
 		// 管理动作：owner-only（handler 内经 requireMinRoleIgnoreDisabled 判定）
-		nr.Post("/{id}/disable", h.nodeDisable)
-		nr.Post("/{id}/enable", h.nodeEnable)
-		// 跨 cluster 搬迁（0005）：源 ∧ 目标 cluster 双 owner（handler 内判定）；
-		// nodeId/公钥/在线连接保留，替代"admin 删节点+重注册"的旧出路
-		nr.Post("/{id}/move", h.moveNode)
-		// 管理端硬删除节点：admin-only（handler 内 isAdminUser 判定），在线则
-		// 同时逐出其控制连接
+		nr.With(maxBodyMiddleware(defaultJSONBodyLimit)).Post("/{id}/disable", h.nodeDisable)
+		nr.With(maxBodyMiddleware(defaultJSONBodyLimit)).Post("/{id}/enable", h.nodeEnable)
+		// 跨 cluster 搬迁（0005）：源 ∧ 目标 cluster 双 owner
+		nr.With(maxBodyMiddleware(defaultJSONBodyLimit)).Post("/{id}/move", h.moveNode)
+		// 管理端硬删除节点：admin-only
 		nr.Delete("/{id}", h.adminDeleteNode)
 	})
 

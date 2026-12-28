@@ -93,6 +93,9 @@ func run() int {
 	if backendErr != nil {
 		slog.Error("uiahost: backend init failed", "err", backendErr)
 	}
+	if cb, ok := backend.(interface{ close() }); ok {
+		defer cb.close()
+	}
 	if err := servePipe(*pipe, secret, backend, backendErr); err != nil {
 		slog.Error("uiahost: serve ended", "err", err)
 		return 1
@@ -130,11 +133,11 @@ const (
 	logRotateKeep           = 3
 )
 
-func rotateLogFile(path string, keep int) {
+func rotateLogFile(path string, keep int) bool {
 	for i := keep - 1; i >= 1; i-- {
 		_ = os.Rename(fmt.Sprintf("%s.%d", path, i), fmt.Sprintf("%s.%d", path, i+1))
 	}
-	_ = os.Rename(path, path+".1")
+	return os.Rename(path, path+".1") == nil
 }
 
 type logFileWriter struct {
@@ -166,14 +169,18 @@ func (w *logFileWriter) Write(p []byte) (int, error) {
 	}
 	if w.f != nil {
 		if w.size+int64(len(p)) > w.max {
-			w.f.Close()
-			rotateLogFile(w.path, logRotateKeep)
+			_ = w.f.Close()
+			rotated := rotateLogFile(w.path, logRotateKeep)
 			if f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
 				w.f = f
-				w.size = 0
+				if rotated {
+					w.size = 0
+				} else if st, serr := f.Stat(); serr == nil {
+					w.size = st.Size()
+				}
 			} else {
+				// 重开失败置 nil 走 stderr 降级,后续写可再尝试打开。
 				w.f = nil
-				w.failed = true
 				return len(p), nil
 			}
 		}

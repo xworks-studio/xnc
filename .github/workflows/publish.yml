@@ -65,13 +65,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: vcpkg-bincache
-          key: vcpkg-bin-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          key: vcpkg-bin-${{ runner.os }}-${{ hashFiles('src/host/vcpkg.json', '.github/workflows/ci.yml') }}
 
-      - name: vcpkg install (host deps - aligned with ci.yml host-rust)
+      - name: vcpkg install (host deps - manifest aligned with ci.yml host-rust)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
-          & C:\vcpkg\vcpkg.exe install --triplet x64-windows-static ffmpeg[amf,avcodec,avformat,core,nvcodec,openh264,qsv,swresample,swscale] libyuv
+          & C:\vcpkg\vcpkg.exe install --triplet x64-windows-static --x-manifest-root=src\host --x-install-root=C:\vcpkg\installed
 
       - name: install Inno Setup
         shell: pwsh
@@ -94,15 +94,31 @@ jobs:
         shell: pwsh
         run: |
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          $pfx = "$env:RUNNER_TEMP\codesign.pfx"
           powershell -NoProfile -ExecutionPolicy Bypass -File src\installer\build.ps1 `
-            -Version $env:VERSION -Channel $env:CHANNEL -ISCC $iscc
-          $name = "XNC-Installer$(if ($env:CHANNEL -eq 'dev') {'-dev'})-$env:VERSION.exe"
+            -Version $env:VERSION -Channel $env:CHANNEL -ISCC $iscc -PfxPath $pfx -RequireSigned
+          if ($LASTEXITCODE -ne 0) { throw "build.ps1 failed (exit $LASTEXITCODE)" }
+          $suffix = if ($env:CHANNEL -eq 'dev' -and -not $env:VERSION.EndsWith('-dev')) { '-dev' } else { '' }
+          $name = "XNC-Installer$suffix-$env:VERSION.exe"
+          if (-not (Test-Path "bin\$name")) { throw "expected installer artifact not found: bin\$name" }
           "ARTIFACT=bin\$name" | Out-File $env:GITHUB_ENV -Append utf8
+
+      - name: build linux tarball (amd64)
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File deploy\build-linux.ps1 `
+            -Version $env:VERSION -Arch amd64
+          if ($LASTEXITCODE -ne 0) { throw "build-linux.ps1 failed (exit $LASTEXITCODE)" }
+          $lname = "xnc-linux-amd64-$env:VERSION.tar.gz"
+          if (-not (Test-Path "bin\$lname")) { throw "expected linux artifact not found: bin\$lname" }
+          "LINUX_ARTIFACT=bin\$lname" | Out-File $env:GITHUB_ENV -Append utf8
 
       - name: create immutable tag at main HEAD
         # 构建成功后才打 tag：构建/签名失败不产生孤儿 tag，可直接重触发。
         shell: pwsh
         run: |
+          if (-not (Test-Path $env:ARTIFACT)) { throw "refusing to tag: missing artifact $env:ARTIFACT" }
+          if (-not (Test-Path $env:LINUX_ARTIFACT)) { throw "refusing to tag: missing artifact $env:LINUX_ARTIFACT" }
           git config user.name "xnc-release-bot"
           git config user.email "release@xnc.app"
           $tag = "v$env:VERSION"
@@ -117,6 +133,8 @@ jobs:
           files: |
             ${{ env.ARTIFACT }}
             ${{ env.ARTIFACT }}.sha256
+            ${{ env.LINUX_ARTIFACT }}
+            ${{ env.LINUX_ARTIFACT }}.sha256
           body: ${{ env.RELEASE_BODY }}
           # dev 频道标记 prerelease：GitHub "Latest" 仅指向 stable（与
           # 下载页展示一致）。server 侧同步按 tag 分类，不依赖该标记。
@@ -126,7 +144,8 @@ jobs:
         shell: pwsh
         run: |
           $sha = (Get-FileHash $env:ARTIFACT -Algorithm SHA256).Hash.ToLower()
-          Write-Host "released $env:VERSION ($env:CHANNEL) sha256=$sha"
+          $lsha = (Get-FileHash $env:LINUX_ARTIFACT -Algorithm SHA256).Hash.ToLower()
+          Write-Host "released $env:VERSION ($env:CHANNEL) win_sha256=$sha linux_sha256=$lsha"
           Write-Host "发布终点为 GitHub Release；生产 server 由 installersync 在一个同步间隔内自动拉取"
           Write-Host "验证：curl https://xnc.app/installer.json?channel=$env:CHANNEL （约 5 分钟内生效）"
 

@@ -6,9 +6,14 @@
 package rtv
 
 import (
+	"context"
 	"crypto/tls"
+	"errors"
 	"sync"
 	"sync/atomic"
+
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/webtransport-go"
 )
 
 // EmbeddedRelayID 内嵌中继（relay-0）的 rid：server 进程内装配时票据
@@ -68,10 +73,12 @@ type Server struct {
 	// wtAllowOrigins 额外放行 Origin 精确匹配表（见 Options.WTAllowOrigins）。
 	wtAllowOrigins map[string]bool
 
-	// 实际监听地址（":0" → ephemeral 后回填；测试读取）。
+	// 实际监听地址与底层句柄（":0" → ephemeral 后回填；Close 时关闭）。
 	addrMu       sync.Mutex
 	hostAddrInfo string
 	wtAddrInfo   string
+	hostListener *quic.Listener
+	wtServer     *webtransport.Server
 }
 
 // ActualAddrs 返回两腿的实际监听地址（Start 后可用；测试与观测用）。
@@ -124,10 +131,33 @@ func (s *Server) Start() error {
 	}
 	if s.wtAddr != "" {
 		if err := s.serveWTLeg(s.wtAddr); err != nil {
+			_ = s.Close(context.Background())
 			return err
 		}
 	}
 	return nil
+}
+
+// Close 优雅关闭 host QUIC 与 WT 监听腿。
+func (s *Server) Close(_ context.Context) error {
+	s.addrMu.Lock()
+	hl := s.hostListener
+	wt := s.wtServer
+	s.hostListener = nil
+	s.wtServer = nil
+	s.addrMu.Unlock()
+	var errs []error
+	if hl != nil {
+		if err := hl.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if wt != nil {
+		if err := wt.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // RelayID 返回当前生效的本中继 rid（并发安全）。

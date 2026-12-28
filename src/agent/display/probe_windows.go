@@ -94,7 +94,8 @@ func probeConsoleDisplays() (total int, physicalActive bool, ok bool) {
 		return 0, false, false
 	}
 	defer windows.CloseHandle(outR)
-	if err := windows.SetHandleInformation(outR, windows.HANDLE_FLAG_INHERIT, 1); err != nil {
+	// 必须将写端 outW（子进程 StdOutput/StdErr）设为可继承，而非读端 outR。
+	if err := windows.SetHandleInformation(outW, windows.HANDLE_FLAG_INHERIT, 1); err != nil {
 		windows.CloseHandle(outW)
 		return 0, false, false
 	}

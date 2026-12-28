@@ -227,8 +227,8 @@ impl ScreenCapturer {
                         (x, y, d.width(), d.height())
                     })
                     .collect();
-                let cur = (self.width, self.height);
-                if !geometry.iter().any(|&(_, _, w, h)| (w, h) == cur) {
+                let cur = (self.origin, self.width, self.height);
+                if !geometry.iter().any(|&(x, y, w, h)| ((x, y), w, h) == cur) {
                     tracing::warn!("display geometry changed: {:?}, reinit", geometry);
                     return Ok(CaptureOutcome::Reinit);
                 }
@@ -302,18 +302,24 @@ impl ScreenCapturer {
         }
 
         // 帧内容比较跳帧（rustdesk would_block_if_equal）。
-        // 光标单次采样：判变与稍后绘制共用同一 snap（两次独立 GetCursorInfo
-        // 会被高频注入插队，绘制位与判定位错帧）。
+        // 仅在启用 draw_cursor 时才采样光标，避免默认模式下无意义的 GetCursorInfo 与缓冲拷贝。
         let changed = data != self.last_raw.as_slice();
-        let snap = self.cursor.snapshot();
-        let cursor_sig = CursorPainter::sig(&snap);
-        let cursor_moved = cursor_sig != self.last_cursor_sig;
+        let (snap_opt, cursor_moved) = if self.draw_cursor {
+            let snap = self.cursor.snapshot();
+            let sig = CursorPainter::sig(&snap);
+            let moved = sig != self.last_cursor_sig;
+            (Some((snap, sig)), moved)
+        } else {
+            (None, false)
+        };
 
         if !changed && !cursor_moved {
             self.frames_skipped_equal += 1;
             return Ok(CaptureOutcome::NoChange);
         }
-        self.last_cursor_sig = cursor_sig;
+        if let Some((_, sig)) = &snap_opt {
+            self.last_cursor_sig = *sig;
+        }
 
         if changed {
             self.last_raw.clear();
@@ -322,15 +328,15 @@ impl ScreenCapturer {
             self.cursor_only_frames += 1;
         }
 
-        // 合成输出：干净底图 + 光标
-        self.composited.clear();
-        self.composited.extend_from_slice(&self.last_raw);
-        if self.draw_cursor {
-            self.cursor.draw(&mut self.composited, w, h, &snap, self.origin);
-        }
         // 帧已实际产出：连击清零。
         self.dxgi_no_frame_streak = 0;
-        Ok(CaptureOutcome::Frame(&self.composited))
+        if let Some((snap, _)) = snap_opt {
+            self.composited.clear();
+            self.composited.extend_from_slice(&self.last_raw);
+            self.cursor.draw(&mut self.composited, w, h, &snap, self.origin);
+            return Ok(CaptureOutcome::Frame(&self.composited));
+        }
+        Ok(CaptureOutcome::Frame(&self.last_raw))
     }
 
     /// 桌面无新帧时：仅光标移动则重新合成（Sunshine cursor-only 路径）；
@@ -352,6 +358,9 @@ impl ScreenCapturer {
             self.cursor_only_frames += 1;
             snap_opt = Some(snap);
         }
+        if !self.draw_cursor {
+            return Ok(CaptureOutcome::Frame(&self.last_raw));
+        }
         // force 路径没有采样过：补一次（首帧场景光标未必在屏幕上）
         let snap = match snap_opt {
             Some(s) => s,
@@ -359,9 +368,7 @@ impl ScreenCapturer {
         };
         self.composited.clear();
         self.composited.extend_from_slice(&self.last_raw);
-        if self.draw_cursor {
-            self.cursor.draw(&mut self.composited, self.width, self.height, &snap, self.origin);
-        }
+        self.cursor.draw(&mut self.composited, self.width, self.height, &snap, self.origin);
         Ok(CaptureOutcome::Frame(&self.composited))
     }
 }
@@ -462,6 +469,9 @@ impl CursorPainter {
 
     /// 旧路径兜底（GetDIBits 失败时；行为对齐修复前的 DrawIconEx 合成）。
     fn draw_iconex_fallback(&mut self, bgra: &mut [u8], w: usize, h: usize, snap: &CursorSnap, origin: (i32, i32)) {
+        if w == 0 || h == 0 {
+            return;
+        }
         unsafe {
             let mut ii: winapi::um::winuser::ICONINFO = std::mem::zeroed();
             if winapi::um::winuser::GetIconInfo(snap.hcursor as winapi::shared::windef::HCURSOR, &mut ii) == 0 {
@@ -476,6 +486,12 @@ impl CursorPainter {
             };
 
             let hdc_screen = winapi::um::winuser::GetDC(std::ptr::null_mut());
+            if hdc_screen.is_null() {
+                self.warn_once("GetDC failed");
+                free_bmp(ii.hbmMask);
+                free_bmp(ii.hbmColor);
+                return;
+            }
             let hdc_mem = winapi::um::wingdi::CreateCompatibleDC(hdc_screen);
             if hdc_mem.is_null() {
                 self.warn_once("CreateCompatibleDC failed");
@@ -543,8 +559,12 @@ impl CursorPainter {
     }
 }
 
-/// 预乘 BGRA 精灵 over 混合到 BGRA 帧（负坐标/越界逐像素裁剪）。
+/// 预乘 BGRA 精灵 over 混合到 BGRA 帧（负坐标/越界逐像素裁剪；按真实行距 pitch 索引）。
 fn blend_sprite(dst: &mut [u8], dw: usize, dh: usize, sprite: &CursorSprite, x: i32, y: i32) {
+    let pitch = dst.len() / dh.max(1);
+    if pitch < dw.saturating_mul(4) {
+        return;
+    }
     for sy in 0..sprite.h {
         let dy = y + sy as i32;
         if dy < 0 || dy >= dh as i32 {
@@ -560,7 +580,7 @@ fn blend_sprite(dst: &mut [u8], dw: usize, dh: usize, sprite: &CursorSprite, x: 
             if a == 0 {
                 continue;
             }
-            let di = (dy as usize * dw + dx as usize) * 4;
+            let di = dy as usize * pitch + dx as usize * 4;
             if a >= 255 {
                 dst[di] = sprite.data[si];
                 dst[di + 1] = sprite.data[si + 1];
@@ -849,7 +869,6 @@ unsafe fn build_mono_sprite(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn sprite(w: usize, h: usize, data: Vec<u8>) -> CursorSprite {
         CursorSprite { w, h, hot_x: 0, hot_y: 0, data }

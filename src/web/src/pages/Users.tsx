@@ -1,18 +1,14 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { api, APIError } from "../api";
+import AdminForbidden from "../components/AdminForbidden";
 import Drawer from "../components/Drawer";
 import KpiCard from "../components/KpiCard";
 import Modal from "../components/Modal";
+import { formatRelativeTime } from "../reltime";
 import type { UserDTO } from "../types";
 
 function lastLogin(iso: string | null | undefined): string {
-  if (!iso) return "never";
-  const ms = Date.now() - Date.parse(iso);
-  if (Number.isNaN(ms)) return "never";
-  if (ms < 60_000) return `${Math.max(1, Math.floor(ms / 1000))}s ago`;
-  if (ms < 3_600_000) return `${Math.floor(ms / 60_000)}m ago`;
-  if (ms < 86_400_000) return `${Math.floor(ms / 3_600_000)}h ago`;
-  return new Date(iso).toLocaleString();
+  return iso ? formatRelativeTime(iso) : "never";
 }
 
 function initialsOf(name?: string, email?: string): string {
@@ -22,11 +18,9 @@ function initialsOf(name?: string, email?: string): string {
   return src.slice(0, 2).toUpperCase();
 }
 
-/**
- * Users 管理（Obsidian 重构版）：4 列微柱状概览条 + 头像首字母高密度表 + 右侧滑出 Manage Drawer。
- */
 export default function Users() {
   const [users, setUsers] = useState<UserDTO[] | null>(null);
+  const [loadedAt, setLoadedAt] = useState<number>(0);
   const [forbidden, setForbidden] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -39,7 +33,7 @@ export default function Users() {
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
 
-  const [target, setTarget] = useState<UserDTO | null>(null);
+  const [targetId, setTargetId] = useState<string | null>(null);
   const [nameValue, setNameValue] = useState("");
   const [pwdValue, setPwdValue] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -47,42 +41,58 @@ export default function Users() {
   const [dialogError, setDialogError] = useState<string | null>(null);
   const [dialogNotice, setDialogNotice] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (signal?: AbortSignal) => {
     try {
-      setUsers(await api<UserDTO[]>("/api/users"));
+      const data = await api<UserDTO[]>("/api/users", { signal });
+      if (signal?.aborted) return;
+      setUsers(data);
+      setLoadedAt(Date.now());
       setError(null);
     } catch (err) {
+      if (signal?.aborted) return;
       if (err instanceof APIError && err.code === "FORBIDDEN") setForbidden(true);
       else setError(err instanceof Error ? err.message : "failed to load users");
     }
   }, []);
 
   useEffect(() => {
-    void load();
+    const ac = new AbortController();
+    const init = window.setTimeout(() => void load(ac.signal), 0);
+    return () => {
+      ac.abort();
+      window.clearTimeout(init);
+    };
   }, [load]);
 
-  const usersList = users ?? [];
+  const usersList = useMemo(() => users ?? [], [users]);
+  const target = useMemo(
+    () => (targetId ? (usersList.find((u) => u.id === targetId) ?? null) : null),
+    [targetId, usersList],
+  );
   const q = query.trim().toLowerCase();
-  const filtered = q
-    ? usersList.filter(
-        (u) =>
-          u.email.toLowerCase().includes(q) || u.display_name.toLowerCase().includes(q),
-      )
-    : usersList;
+  const filtered = useMemo(
+    () =>
+      q
+        ? usersList.filter(
+            (u) =>
+              u.email.toLowerCase().includes(q) || u.display_name.toLowerCase().includes(q),
+          )
+        : usersList,
+    [q, usersList],
+  );
 
   const stats = useMemo(() => {
     const total = usersList.length;
     const admins = usersList.filter((u) => u.is_admin).length;
-    const now = Date.now();
     const active24h = usersList.filter(
-      (u) => u.last_login_at && now - Date.parse(u.last_login_at) < 86_400_000,
+      (u) => u.last_login_at && loadedAt - Date.parse(u.last_login_at) < 86_400_000,
     ).length;
     const neverLogged = usersList.filter((u) => !u.last_login_at).length;
     return { total, admins, active24h, neverLogged };
-  }, [usersList]);
+  }, [usersList, loadedAt]);
 
   function openManage(u: UserDTO) {
-    setTarget(u);
+    setTargetId(u.id);
     setNameValue(u.display_name);
     setPwdValue("");
     setConfirmDelete(false);
@@ -155,7 +165,7 @@ export default function Users() {
     try {
       await api(`/api/users/${target.id}`, { method: "DELETE" });
       setNotice(`User ${target.email} deleted`);
-      setTarget(null);
+      setTargetId(null);
       await load();
     } catch (err) {
       setDialogError(err instanceof Error ? err.message : "failed to delete user");
@@ -166,16 +176,7 @@ export default function Users() {
   }
 
   if (forbidden) {
-    return (
-      <div className="page-stack">
-        <h1>Users</h1>
-        <div className="card">
-          <p className="dim" style={{ margin: 0 }}>
-            Admin access required.
-          </p>
-        </div>
-      </div>
-    );
+    return <AdminForbidden title="Users" />;
   }
 
   return (
@@ -348,7 +349,7 @@ export default function Users() {
       )}
 
       {target && (
-        <Drawer title={`Manage · ${target.display_name || target.email}`} onClose={() => setTarget(null)}>
+        <Drawer title={`Manage · ${target.display_name || target.email}`} onClose={() => setTargetId(null)}>
           <div className="manage-head">
             <span className={`avatar-dot ${target.is_admin ? "violet" : "cyan"}`}>
               {initialsOf(target.display_name, target.email)}
@@ -362,8 +363,7 @@ export default function Users() {
             className="manage-section"
             onSubmit={async (e) => {
               e.preventDefault();
-              const ok = await patch({ display_name: nameValue }, "Display name saved");
-              if (ok) setTarget({ ...target, display_name: nameValue });
+              await patch({ display_name: nameValue }, "Display name saved");
             }}
           >
             <label>
@@ -391,11 +391,10 @@ export default function Users() {
               className="secondary small"
               disabled={dialogBusy}
               onClick={async () => {
-                const ok = await patch(
+                await patch(
                   { is_admin: !target.is_admin },
                   target.is_admin ? "Admin access revoked" : "Admin access granted",
                 );
-                if (ok) setTarget({ ...target, is_admin: !target.is_admin });
               }}
             >
               {target.is_admin ? "Revoke" : "Make admin"}
@@ -409,7 +408,7 @@ export default function Users() {
               const ok = await patch({ password: pwdValue }, "Password reset (next login)");
               if (ok) {
                 setPwdValue("");
-                setTarget(null);
+                setTargetId(null);
               }
             }}
           >

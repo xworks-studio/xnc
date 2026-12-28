@@ -135,7 +135,6 @@ func (h *handlers) startSessionWithMinRole(w http.ResponseWriter, r *http.Reques
 	extraFn func(res *session.CreateResult) map[string]any,
 	finishExtra func(sessionID, reason string),
 ) (*session.CreateResult, bool) {
-	u := auth.UserFrom(r.Context())
 	nodeID, err := uuid.Parse(chi.URLParam(r, "id"))
 	if err != nil {
 		respondError(w, proto.Err(404, proto.CodeNodeNotFound, "node not found"))
@@ -145,6 +144,24 @@ func (h *handlers) startSessionWithMinRole(w http.ResponseWriter, r *http.Reques
 	_, role, ok := h.requireMinRoleWithRole(w, r, nodeID, minRole)
 	if !ok {
 		return nil, false
+	}
+	return h.startSessionForNode(w, r, nodeID, role, kind, params, openAction, closeAction,
+		extra, auditExtra, extraFn, finishExtra)
+}
+
+// startSessionForNode 在调用方已完成 RBAC 检查后执行会话创建、路由与分发（避免 desktopStart 重复查库）。
+func (h *handlers) startSessionForNode(w http.ResponseWriter, r *http.Request,
+	nodeID uuid.UUID, role, kind string, params json.RawMessage, openAction, closeAction string,
+	extra map[string]any, auditExtra map[string]string,
+	extraFn func(res *session.CreateResult) map[string]any,
+	finishExtra func(sessionID, reason string),
+) (*session.CreateResult, bool) {
+	u := auth.UserFrom(r.Context())
+	var clusterID pgtype.UUID
+	if h.st != nil {
+		if n, err := h.st.Q().GetNodeByID(r.Context(), nodeID); err == nil {
+			clusterID = pgUUID(n.ClusterID)
+		}
 	}
 	// Create 内部检查 reg.Online：节点无控制连接 → 409 NODE_OFFLINE。
 	var res *session.CreateResult
@@ -161,9 +178,7 @@ func (h *handlers) startSessionWithMinRole(w http.ResponseWriter, r *http.Reques
 	}
 
 	// relay 数据面（2026-09-11 Stage B）：exec/shell/file/tunnel/CU 的会话
-	// 双腿改经外置 relay 的 session router（sdata 票据即凭证，路径与主站
-	// 同形——agent/CLI 对 URL 无假设，web toWsUrl 透传绝对地址，存量端
-	// 零改动）。desktop 除外（RTV 专腿）。无可用的 sdata 端点 = 主站旧路径。
+	// 双腿改经外置 relay 的 session router（sdata 票据即凭证）。
 	var relayFinish func()
 	agentWSURL := wsBaseURL(r) + "/api/agent/session?token=" + res.AgentToken
 	clientWSURL := "/api/session/" + res.Session.ID + "?token=" + res.ClientToken
@@ -175,7 +190,7 @@ func (h *handlers) startSessionWithMinRole(w http.ResponseWriter, r *http.Reques
 				agentWSURL = "wss://" + ep + "/api/agent/session?token=" + atok
 				clientWSURL = "wss://" + ep + "/api/session/" + res.Session.ID + "?token=" + ctok
 				h.sess.MarkRelayRouted(res.Session.ID)
-				relayFinish = func() { // 终局撤销：relay 关腿 + 墓碑（票据不可复活）
+				relayFinish = func() {
 					h.pool.SessionKill(rid, nodeID.String(), res.Session.ID, "session-end")
 				}
 				slog.Info("session routed via relay", "kind", kind, "session", res.Session.ID, "relay", rid)
@@ -185,37 +200,7 @@ func (h *handlers) startSessionWithMinRole(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	// 钩子在 Create 后立即装配（早于任何可触发 NotifyClose 的路径）。
-	// finish 不含会话内容（命令/VT），仅 reason/kind/sessionId。
-	h.sess.SetFinishFn(res.Session, func(reason string) {
-		ctx, cancel := context.WithTimeout(context.Background(), auditInsertTimeout)
-		defer cancel()
-		_ = h.st.Q().InsertAuditLog(ctx, sqlc.InsertAuditLogParams{
-			UserID: pgUUID(u.ID), NodeID: pgUUID(nodeID), Action: closeAction,
-			Metadata: mustJSON(map[string]string{
-				"reason": reason, "kind": kind, "sessionId": res.Session.ID,
-			}),
-		})
-		if relayFinish != nil {
-			relayFinish()
-		}
-		if finishExtra != nil {
-			finishExtra(res.Session.ID, reason)
-		}
-	})
-	// NotifyClose → SESSION_CLOSE 经控制连接下发；连接已失则跳过。
-	h.sess.SetNotifyFn(res.Session, func(sc proto.SessionClose) error {
-		if nc := h.reg.Get(nodeID.String()); nc != nil && nc.Send != nil {
-			msg, err := proto.NewMsg(proto.TypeSessionClose, sc)
-			if err != nil {
-				return err
-			}
-			return nc.Send(msg)
-		}
-		return nil
-	})
-
-	// 控制连接下发 SESSION_OPEN；失败 → 兜底清理会话 + 409 NODE_OFFLINE。
+	// 控制连接下发 SESSION_OPEN；失败直接回收会话（未下发成功时不记伪 close 审计）。
 	nodeConn := h.reg.Get(nodeID.String())
 	if nodeConn == nil || nodeConn.Send == nil {
 		h.sess.NotifyClose(res.Session.ID, "node-offline")
@@ -239,7 +224,34 @@ func (h *handlers) startSessionWithMinRole(w http.ResponseWriter, r *http.Reques
 		return nil, false
 	}
 
-	// 独立 background ctx：此刻 SESSION_OPEN 已下发，审计 open 行必须不受客户端断连影响。
+	// 下发成功后再装配 finish/notify 钩子并记录 open 审计。
+	h.sess.SetFinishFn(res.Session, func(reason string) {
+		ctx, cancel := context.WithTimeout(context.Background(), auditInsertTimeout)
+		defer cancel()
+		_ = h.st.Q().InsertAuditLog(ctx, sqlc.InsertAuditLogParams{
+			UserID: pgUUID(u.ID), ClusterID: clusterID, NodeID: pgUUID(nodeID), Action: closeAction,
+			Metadata: mustJSON(map[string]string{
+				"reason": reason, "kind": kind, "sessionId": res.Session.ID,
+			}),
+		})
+		if relayFinish != nil {
+			relayFinish()
+		}
+		if finishExtra != nil {
+			finishExtra(res.Session.ID, reason)
+		}
+	})
+	h.sess.SetNotifyFn(res.Session, func(sc proto.SessionClose) error {
+		if nc := h.reg.Get(nodeID.String()); nc != nil && nc.Send != nil {
+			msg, err := proto.NewMsg(proto.TypeSessionClose, sc)
+			if err != nil {
+				return err
+			}
+			return nc.Send(msg)
+		}
+		return nil
+	})
+
 	actx, acancel := context.WithTimeout(context.Background(), auditInsertTimeout)
 	defer acancel()
 	meta := map[string]string{"kind": kind, "sessionId": res.Session.ID}
@@ -247,7 +259,7 @@ func (h *handlers) startSessionWithMinRole(w http.ResponseWriter, r *http.Reques
 		meta[k] = v
 	}
 	_ = h.st.Q().InsertAuditLog(actx, sqlc.InsertAuditLogParams{
-		UserID: pgUUID(u.ID), NodeID: pgUUID(nodeID), Action: openAction,
+		UserID: pgUUID(u.ID), ClusterID: clusterID, NodeID: pgUUID(nodeID), Action: openAction,
 		Metadata: mustJSON(meta),
 	})
 	// AgentToken 绝不进 REST 响应；client 拿到的 token 是一次性 ClientToken。

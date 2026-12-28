@@ -68,16 +68,21 @@ func TestAdminResetPassword(t *testing.T) {
 	assert.Equal(t, 200, doJSON(t, srv.URL, "PATCH", "/api/users/"+uid, admin,
 		`{"password":"NewPwd-123456!"}`).StatusCode)
 
-	// 旧 token 仍有效（JWT 与密码无关；/api/clusters 非 admin 端点），旧密码
-	// 登录失败、新密码成功。
-	assert.Equal(t, 200, doJSON(t, srv.URL, "GET", "/api/clusters", tok, "").StatusCode)
+	// 0008 token_version：管理员重置密码会立即递增 token_version 吊销旧 token，
+	// 旧密码登录失败、新密码登录成功。
+	assert.Equal(t, 401, doJSON(t, srv.URL, "GET", "/api/clusters", tok, "").StatusCode)
 	assert.Equal(t, 401, doJSON(t, srv.URL, "POST", "/api/auth/login", "",
 		`{"email":"reset@t.local","password":"pw-654321"}`).StatusCode)
-	assert.Equal(t, 200, doJSON(t, srv.URL, "POST", "/api/auth/login", "",
-		`{"email":"reset@t.local","password":"NewPwd-123456!"}`).StatusCode)
+	loginResp := doJSON(t, srv.URL, "POST", "/api/auth/login", "",
+		`{"email":"reset@t.local","password":"NewPwd-123456!"}`)
+	assert.Equal(t, 200, loginResp.StatusCode)
+	var loginOut struct {
+		Token string `json:"token"`
+	}
+	require.NoError(t, decodeJSON(loginResp.Body, &loginOut))
 
 	// 非 admin 重置他人密码 → 403；空密码 → 400。
-	assert.Equal(t, 403, doJSON(t, srv.URL, "PATCH", "/api/users/"+uid, tok,
+	assert.Equal(t, 403, doJSON(t, srv.URL, "PATCH", "/api/users/"+uid, loginOut.Token,
 		`{"password":"hijack-123"}`).StatusCode)
 	assert.Equal(t, 400, doJSON(t, srv.URL, "PATCH", "/api/users/"+uid, admin,
 		`{"password":""}`).StatusCode)

@@ -21,7 +21,9 @@ pub struct Stats {
     // 控制面
     pub ctrl_msgs_rx: AtomicU64,
     pub ctrl_bytes_rx: AtomicU64,
+    /// 单调递增计数（各消费端独立记录上次水位做差分，避免 swap(0) 互吞）
     pub loss_reports_rx: AtomicU64,
+    last_log_loss_rx: AtomicU64,
     pub idr_forced: AtomicU64,
     // 会话
     pub reconnects: AtomicU64,
@@ -90,7 +92,10 @@ impl Stats {
         let skipped = f(&self.frames_skipped_equal);
         let cursor_only = f(&self.cursor_only_frames);
         let dropped = f(&self.frames_dropped_disconnected);
-        let loss_rx = f(&self.loss_reports_rx);
+        let cur_loss = self.loss_reports_rx.load(Ordering::Relaxed);
+        let prev_loss = self.last_log_loss_rx.swap(cur_loss, Ordering::Relaxed);
+        let loss_rx = cur_loss.saturating_sub(prev_loss);
+        let captured = f(&self.frames_captured);
         let idr = f(&self.idr_forced);
         let mbps = bytes as f64 * 8.0 / 1_000_000.0;
         let v = serde_json::json!({
@@ -100,6 +105,7 @@ impl Stats {
             "fps": fps_setting,
             "kbps": bitrate_kbs,
             "fec": fec_pct,
+            "cap": captured,
             "sent": frames,
             "pkt": pkts,
             "mbps": (mbps * 100.0).round() / 100.0,

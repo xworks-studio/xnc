@@ -12,6 +12,10 @@
 }
 
 {$XNC_DOMAIN} {
+	# 屏蔽公网访问 Prometheus 内部指标端点。
+	handle /metrics {
+		respond 404
+	}
 	reverse_proxy xnc-server:8080 {
 		flush_interval -1
 	}

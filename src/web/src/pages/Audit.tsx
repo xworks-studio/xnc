@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { api, APIError } from "../api";
+import AdminForbidden from "../components/AdminForbidden";
 import { formatRelativeTime } from "../reltime";
 import type { AuditEntryDTO, NodeDTO } from "../types";
 
@@ -56,21 +57,19 @@ export default function Audit() {
 
   // 拉取节点清单填充过滤下拉（非关键路径，失败静默）。
   useEffect(() => {
-    let alive = true;
-    api<NodeDTO[]>("/api/nodes")
+    const ac = new AbortController();
+    api<NodeDTO[]>("/api/nodes", { signal: ac.signal })
       .then((list) => {
-        if (alive) setNodes(list);
+        if (!ac.signal.aborted) setNodes(list);
       })
       .catch(() => {
         /* 下拉保持仅 All nodes */
       });
-    return () => {
-      alive = false;
-    };
+    return () => ac.abort();
   }, []);
 
   useEffect(() => {
-    let alive = true;
+    const ac = new AbortController();
     const params = new URLSearchParams();
     if (actionFilter.trim()) params.set("action", actionFilter.trim());
     if (nodeId) params.set("nodeId", nodeId);
@@ -79,16 +78,16 @@ export default function Audit() {
     if (offset > 0) params.set("offset", String(offset));
 
     const qs = params.toString();
-    api<AuditEntryDTO[]>(`/api/audit${qs ? `?${qs}` : ""}`)
+    api<AuditEntryDTO[]>(`/api/audit${qs ? `?${qs}` : ""}`, { signal: ac.signal })
       .then((data) => {
-        if (!alive) return;
+        if (ac.signal.aborted) return;
         setRows(data);
         setError(null);
         setForbidden(false);
         setLoading(false);
       })
       .catch((err) => {
-        if (!alive) return;
+        if (ac.signal.aborted) return;
         setLoading(false);
         if (err instanceof APIError && err.code === "FORBIDDEN") {
           setForbidden(true);
@@ -97,16 +96,16 @@ export default function Audit() {
         }
       });
 
-    return () => {
-      alive = false;
-    };
+    return () => ac.abort();
   }, [actionFilter, nodeId, since, offset, refreshTick]);
 
   function applyAction(next: string) {
     setActionInput(next);
+    if (next !== actionFilter || offset !== 0) {
+      setLoading(true);
+    }
     setActionFilter(next);
     setOffset(0);
-    setLoading(true);
   }
 
   function toggleRow(id: number) {
@@ -114,16 +113,7 @@ export default function Audit() {
   }
 
   if (forbidden) {
-    return (
-      <div>
-        <h1>Audit Log</h1>
-        <div className="card">
-          <p className="dim" style={{ margin: 0 }}>
-            Admin access required.
-          </p>
-        </div>
-      </div>
-    );
+    return <AdminForbidden title="Audit Log" />;
   }
 
   const count = rows?.length ?? 0;

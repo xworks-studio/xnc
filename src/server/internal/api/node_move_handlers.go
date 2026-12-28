@@ -71,13 +71,14 @@ func (h *handlers) moveNode(w http.ResponseWriter, r *http.Request) {
 
 	// 目标内名字唯一化（enroll 同款 hostname-2 递增）。
 	name := node.Name
-	for i := 2; ; i++ {
+	nextSuffix := 2
+	for ; ; nextSuffix++ {
 		if _, err := q.GetNodeByNameInCluster(ctx, sqlc.GetNodeByNameInClusterParams{
 			ClusterID: target.ID, Name: name,
 		}); err != nil {
 			break
 		}
-		name = node.Name + "-" + strconv.Itoa(i)
+		name = node.Name + "-" + strconv.Itoa(nextSuffix)
 	}
 
 	for attempt := 0; ; attempt++ {
@@ -139,12 +140,13 @@ func (h *handlers) moveNode(w http.ResponseWriter, r *http.Request) {
 				"machineId already registered in another cluster"))
 			return
 		case "nodes_cluster_id_name_key":
-			// 名字唯一化竞态：换下一后缀重试（≤3 次后放弃）。
+			// 名字唯一化竞态：从预检计数器继续递增重试（≤3 次后放弃）。
 			if attempt >= 3 {
 				respondError(w, proto.Err(500, proto.CodeInternal, "move node name conflict"))
 				return
 			}
-			name = node.Name + "-" + strconv.Itoa(attempt+2)
+			nextSuffix++
+			name = node.Name + "-" + strconv.Itoa(nextSuffix)
 		default:
 			respondError(w, proto.Err(500, proto.CodeInternal, "move node"))
 			return

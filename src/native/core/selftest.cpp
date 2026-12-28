@@ -223,7 +223,7 @@ int SelftestMain() {
                                 0x5a,0x00,0x3f,0x08,0x9d,0x27,0x39,0x83,0x9d,0xec,0x58,0xb9,0x64,0xec,0x38,0x43};
         CHECK("rfc4231", std::memcmp(mac, want, 32)==0);
     }
-    { // 握手 payload 往返
+    { // 握手 payload 往返（与 src/proto-fixtures/fixture-xnip.json 保持一致）
         uint8_t nonce[16]; for (int i=0;i<16;i++) nonce[i]=(uint8_t)i;
         Frame h{0, kMsgHello, 0, EncodeHello(4242, nonce)};
         uint32_t pid; uint8_t n2[16];
@@ -232,6 +232,16 @@ int SelftestMain() {
         Frame hp{0, kMsgHelloProof, 0, EncodeHelloProof(7, nonce, proof)};
         uint8_t n3[16], p3[32];
         CHECK("helloproof-rt", DecodeHelloProof(hp, pid, n3, p3)==DecodeResult::Ok && pid==7 && std::memcmp(p3,proof,32)==0);
+        uint8_t secret[32];
+        for (int i=0;i<32;i++) secret[i]=(uint8_t)((i%16)*0x11);
+        uint8_t xproof[32];
+        CHECK("proof-hmac", HmacSha256(secret,32,nonce,16,xproof));
+        const uint8_t want_xp[32]={0x83,0x12,0xd1,0x8b,0x45,0xf3,0x59,0x87,0xab,0x5a,0x68,0x1c,0x14,0xa4,0x4a,0xb1,
+                                   0x10,0xc5,0x42,0x70,0xa0,0x6c,0x04,0x0e,0xdf,0x82,0xfe,0x57,0x97,0x9a,0xe5,0xd2};
+        CHECK("proof-vec", std::memcmp(xproof, want_xp, 32)==0);
+        Frame pf{0, kMsgProof, 0, EncodeProof(xproof)};
+        uint8_t p4[32];
+        CHECK("proof-rt", DecodeProof(pf, p4)==DecodeResult::Ok && std::memcmp(p4, want_xp, 32)==0);
     }
     { // Task 6: 纯校验路径(不触真实令牌操作 —— 那需要 SYSTEM/SeTcb)
       // 会话目标:仅活动 console 会话合法;锁屏 console 同样合法由

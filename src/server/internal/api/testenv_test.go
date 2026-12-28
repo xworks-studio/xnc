@@ -71,9 +71,15 @@ func newTestEnvWithCfg(t *testing.T, mutate func(*config.Config)) *TestEnv {
 	reg := registry.New()
 	// 测试注入共享 manager（NewRouterWithSession），env.Sess 供测试直接驱动会话生命周期。
 	sess := session.New(reg, slog.Default())
-	h := NewRouterWithSession(st, cfg, reg, sess)
+	h, closeFn := newRouterWithSession(st, cfg, reg, sess)
 	srv := httptest.NewServer(h)
-	t.Cleanup(srv.Close)
+	t.Cleanup(func() {
+		srv.Close()
+		if closeFn != nil {
+			closeFn()
+		}
+		sess.Close()
+	})
 	return &TestEnv{
 		Router: h, srv: srv, Store: st, Cfg: cfg, reg: reg, Sess: sess,
 		nodes: map[string]ed25519.PrivateKey{},

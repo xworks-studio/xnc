@@ -1,0 +1,249 @@
+import { useCallback, useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from "react";
+import {
+  classifyKeyDown,
+  ClipAssembler,
+  isPasteCombo,
+  isTextPathKey,
+  makeSetChunks,
+  truncateUtf8,
+} from "../../lib/rtvInput";
+
+interface UseRtvInputOptions {
+  canvasRef: RefObject<HTMLCanvasElement | null>;
+  sendCtrlRef: RefObject<((obj: unknown) => void) | null>;
+  pendingMoveRef: RefObject<{ x: number; y: number } | null>;
+  inputAllowed: boolean;
+  inputAllowedRef: RefObject<boolean>;
+}
+
+export function useRtvInput({
+  canvasRef,
+  sendCtrlRef,
+  pendingMoveRef,
+  inputAllowed,
+  inputAllowedRef,
+}: UseRtvInputOptions) {
+  const [remoteClipLen, setRemoteClipLen] = useState(0);
+  const [clipNotice, setClipNotice] = useState<string | null>(null);
+  const [pasteOpen, setPasteOpen] = useState(false);
+  const [pasteText, setPasteText] = useState("");
+
+  const remoteClipRef = useRef("");
+  const clipAssemblerRef = useRef(new ClipAssembler());
+  const pasteSeqRef = useRef(0);
+  const pendingPasteRef = useRef<number | null>(null);
+  const pasteTimerRef = useRef<number | undefined>(undefined);
+  const suppressKeyUpRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    return () => {
+      window.clearTimeout(pasteTimerRef.current);
+    };
+  }, []);
+
+  const sendPasteText = useCallback(
+    (raw: string) => {
+      const { text } = truncateUtf8(raw);
+      if (!text) return;
+      const seq = ++pasteSeqRef.current;
+      pendingPasteRef.current = seq;
+      for (const c of makeSetChunks(text, seq)) {
+        sendCtrlRef.current?.({
+          type: "input",
+          event: "clipboard",
+          kind: "set-text",
+          ...c,
+        });
+      }
+      window.clearTimeout(pasteTimerRef.current);
+      pasteTimerRef.current = window.setTimeout(() => {
+        if (pendingPasteRef.current === seq) {
+          pendingPasteRef.current = null;
+          setClipNotice("Paste timed out waiting for remote ack (3s)");
+        }
+      }, 3000);
+    },
+    [sendCtrlRef],
+  );
+
+  const startPaste = useCallback(() => {
+    const clip = navigator.clipboard;
+    if (!clip?.readText) {
+      setClipNotice("Clipboard read unavailable — use toolbar Paste dialog");
+      setPasteOpen(true);
+      return;
+    }
+    clip
+      .readText()
+      .then((text) => sendPasteText(text))
+      .catch(() => {
+        setClipNotice("Clipboard read denied — use toolbar Paste dialog");
+        setPasteOpen(true);
+      });
+  }, [sendPasteText]);
+
+  const copyRemote = useCallback(() => {
+    navigator.clipboard
+      ?.writeText(remoteClipRef.current)
+      .then(() => setClipNotice("Copied to local clipboard"))
+      .catch(() => setClipNotice("Clipboard copy denied by browser"));
+  }, []);
+
+  const handleClipboardMsg = useCallback(
+    (v: Record<string, unknown>, log: (s: string) => void) => {
+      const ev = v.event;
+      if (ev === "text-chunk") {
+        const done = clipAssemblerRef.current.push({
+          seq: Number(v.seq),
+          index: Number(v.index),
+          total: Number(v.total),
+          text: typeof v.text === "string" ? v.text : "",
+        });
+        if (done) {
+          remoteClipRef.current = done.text;
+          setRemoteClipLen(done.text.length);
+          setClipNotice(`Remote clipboard updated (${done.text.length} chars)`);
+          navigator.clipboard?.writeText(done.text).catch(() => {});
+          log(`Remote clipboard synced: ${done.text.length} chars`);
+        }
+      } else if (ev === "text-end") {
+        if (v.truncated === true) {
+          setClipNotice("Remote clipboard updated (truncated at 256 KiB)");
+        }
+      } else if (ev === "set-ack") {
+        const seq = Number(v.seq);
+        if (pendingPasteRef.current === seq) {
+          pendingPasteRef.current = null;
+          window.clearTimeout(pasteTimerRef.current);
+          if (v.ok === true) {
+            const seq2 = [
+              ["ControlLeft", "down"],
+              ["KeyV", "down"],
+              ["KeyV", "up"],
+              ["ControlLeft", "up"],
+            ] as const;
+            for (const [code, kind] of seq2) {
+              sendCtrlRef.current?.({ type: "input", event: "keyboard", kind, code });
+            }
+            log("Paste completed (remote clipboard set & Ctrl+V injected)");
+          } else {
+            setClipNotice("Failed to write remote clipboard; paste aborted");
+            log("clipboard set-ack: host write failed");
+          }
+        }
+      }
+    },
+    [sendCtrlRef],
+  );
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !inputAllowed) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!inputAllowedRef.current) return;
+      e.preventDefault();
+      sendCtrlRef.current?.({
+        type: "input",
+        event: "mouse",
+        kind: "wheel",
+        dy: Math.sign(e.deltaY) * Math.min(3, Math.abs(e.deltaY) / 100),
+        dx: Math.sign(e.deltaX),
+      });
+    };
+    canvas.addEventListener("wheel", onWheel, { passive: false });
+    return () => canvas.removeEventListener("wheel", onWheel);
+  }, [canvasRef, inputAllowed, inputAllowedRef, sendCtrlRef]);
+
+  useEffect(() => {
+    if (!inputAllowed) return;
+    const suppress = suppressKeyUpRef.current;
+    const editable = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      return t !== null && (t.tagName === "INPUT" || t.tagName === "TEXTAREA");
+    };
+    const onDown = (e: KeyboardEvent) => {
+      if (editable(e)) return;
+      e.preventDefault();
+      if (e.isComposing || e.key === "Process") return;
+      if (isPasteCombo(e)) {
+        suppress.add(e.code);
+        startPaste();
+        return;
+      }
+      const c = classifyKeyDown(e);
+      if (!c) return;
+      if (c.kind === "text") {
+        sendCtrlRef.current?.({ type: "input", event: "keyboard", kind: "text", text: c.text });
+      } else {
+        sendCtrlRef.current?.({ type: "input", event: "keyboard", kind: "down", code: c.code });
+      }
+    };
+    const onUp = (e: KeyboardEvent) => {
+      if (editable(e)) return;
+      e.preventDefault();
+      if (e.isComposing) return;
+      if (suppress.delete(e.code)) return;
+      if (isTextPathKey(e)) return;
+      sendCtrlRef.current?.({ type: "input", event: "keyboard", kind: "up", code: e.code });
+    };
+    window.addEventListener("keydown", onDown);
+    window.addEventListener("keyup", onUp);
+    return () => {
+      window.removeEventListener("keydown", onDown);
+      window.removeEventListener("keyup", onUp);
+      suppress.clear();
+    };
+  }, [inputAllowed, startPaste, sendCtrlRef]);
+
+  const mapToVideo = useCallback(
+    (clientX: number, clientY: number) => {
+      const canvas = canvasRef.current;
+      if (!canvas || canvas.width === 0) return null;
+      const r = canvas.getBoundingClientRect();
+      const scale = Math.min(r.width / canvas.width, r.height / canvas.height);
+      const vw = canvas.width * scale;
+      const vh = canvas.height * scale;
+      const ox = r.left + (r.width - vw) / 2;
+      const oy = r.top + (r.height - vh) / 2;
+      const x = Math.round((clientX - ox) / scale);
+      const y = Math.round((clientY - oy) / scale);
+      return {
+        x: Math.max(0, Math.min(canvas.width - 1, x)),
+        y: Math.max(0, Math.min(canvas.height - 1, y)),
+      };
+    },
+    [canvasRef],
+  );
+
+  const sendMouse = useCallback(
+    (kind: string, extra: Record<string, unknown>) => {
+      if (!inputAllowedRef.current) return;
+      sendCtrlRef.current?.({ type: "input", event: "mouse", kind, ...extra });
+    },
+    [inputAllowedRef, sendCtrlRef],
+  );
+
+  const onMouseMove = useCallback(
+    (e: ReactMouseEvent<HTMLCanvasElement>) => {
+      if (!inputAllowedRef.current) return;
+      const p = mapToVideo(e.clientX, e.clientY);
+      if (p) pendingMoveRef.current = p;
+    },
+    [inputAllowedRef, mapToVideo, pendingMoveRef],
+  );
+
+  return {
+    remoteClipLen,
+    clipNotice,
+    setClipNotice,
+    pasteOpen,
+    setPasteOpen,
+    pasteText,
+    setPasteText,
+    sendPasteText,
+    copyRemote,
+    handleClipboardMsg,
+    sendMouse,
+    onMouseMove,
+  };
+}

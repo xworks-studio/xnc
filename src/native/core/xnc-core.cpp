@@ -376,11 +376,12 @@ int wmain(int argc, wchar_t** argv) {
       }
     }
     wchar_t env_pipe[256];
-    if (pipe_name == kDefaultPipe &&
-        GetEnvironmentVariableW(L"XNC_CORE_PIPE_NAME", env_pipe,
-                                sizeof(env_pipe) / sizeof(wchar_t)) > 0 &&
-        env_pipe[0]) {
-      pipe_name = env_pipe;
+    if (pipe_name == kDefaultPipe) {
+      DWORD pn = GetEnvironmentVariableW(L"XNC_CORE_PIPE_NAME", env_pipe,
+                                         sizeof(env_pipe) / sizeof(wchar_t));
+      if (pn > 0 && pn < sizeof(env_pipe) / sizeof(wchar_t) && env_pipe[0]) {
+        pipe_name = env_pipe;
+      }
     }
     return xnc::RunService(service_name, pipe_name,
                            reinterpret_cast<const uint8_t*>(secret.data()),

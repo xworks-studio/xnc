@@ -16,10 +16,11 @@ type conPTY struct {
 	outR io.ReadCloser
 }
 
-func startConPTY(cols, rows int, exe string, args ...string) (*conPTY, error) {
+func startConPTY(cols, rows int, cwd string, env []string, exe string, args ...string) (*conPTY, error) {
 	return nil, errors.New("conpty: windows only (linux pty arrives in Phase 8)")
 }
 
 func (p *conPTY) Resize(cols, rows int) error { return nil }
 func (p *conPTY) Wait() error                 { return nil }
+func (p *conPTY) ExitCode() (uint32, bool)    { return 0, false }
 func (p *conPTY) KillAndClose()               {}

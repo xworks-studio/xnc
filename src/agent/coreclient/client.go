@@ -133,41 +133,11 @@ func Dial(pipeName string, secret []byte) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("coreclient: dial %s: %w", pipeName, err)
 	}
-	// 握手全程受 deadline 约束;成功后清除,后续读写由各方法自理。
+	// 握手全程受 deadline 约束（复用 ipc.ClientHandshake）。
 	_ = conn.SetDeadline(time.Now().Add(handshakeTimeout))
-
-	myNonce := ipc.NewNonce()
-	if err := ipc.WriteFrame(conn, &ipc.Frame{
-		MessageType: ipc.MsgHello,
-		Payload:     ipc.EncodeHello(uint32(os.Getpid()), myNonce),
-	}); err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("coreclient: send hello: %w", err)
-	}
-	f, err := ipc.ReadFrame(conn)
-	if err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("coreclient: read hello_proof: %w", err)
-	}
-	if f.MessageType != ipc.MsgHelloProof {
-		conn.Close()
-		return nil, fmt.Errorf("coreclient: handshake: got message type %#x, want HELLO_PROOF", f.MessageType)
-	}
-	_, peerNonce, proofC, err := ipc.DecodeHelloProof(f.Payload)
-	if err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("coreclient: decode hello_proof: %w", err)
-	}
-	if !ipc.VerifyProof(secret, myNonce, proofC) {
-		conn.Close()
-		return nil, fmt.Errorf("coreclient: server proof rejected")
-	}
-	if err := ipc.WriteFrame(conn, &ipc.Frame{
-		MessageType: ipc.MsgProof,
-		Payload:     ipc.EncodeProof(ipc.Proof(secret, peerNonce)),
-	}); err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("coreclient: send proof: %w", err)
+	if _, err := ipc.ClientHandshake(conn, secret, uint32(os.Getpid())); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("coreclient: %w", err)
 	}
 	_ = conn.SetDeadline(time.Time{})
 	return &Client{conn: conn}, nil

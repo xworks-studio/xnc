@@ -251,7 +251,9 @@ func run(args []string) int {
 
 	gate := EvaluateGate(r, maxRatio, hasMaxRatio)
 
+	gateOut := os.Stdout
 	if asJSON {
+		gateOut = os.Stderr
 		out, _ := json.MarshalIndent(r, "", "  ")
 		fmt.Println(string(out))
 	} else {
@@ -267,13 +269,13 @@ func run(args []string) int {
 		}
 	}
 	if hasMaxRatio {
-		fmt.Printf("assert max_idr_ratio<=%.4f: %s\n", maxRatio, passFail(gate.Pass && r.IdrRatio <= maxRatio))
+		fmt.Fprintf(gateOut, "assert max_idr_ratio<=%.4f: %s\n", maxRatio, passFail(gate.Pass && r.IdrRatio <= maxRatio))
 	}
 	if !gate.Pass {
-		fmt.Printf("FAIL: %s\n", gate.Reason)
+		fmt.Fprintf(gateOut, "FAIL: %s\n", gate.Reason)
 		return 1
 	}
-	fmt.Println("nalcheck: OK")
+	fmt.Fprintln(gateOut, "nalcheck: OK")
 	return 0
 }
 

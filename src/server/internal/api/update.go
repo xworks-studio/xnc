@@ -77,7 +77,7 @@ func (h *handlers) maybeOfferUpdate(ctx context.Context, nodeID uuid.UUID, curre
 	if platform == "linux" {
 		artifact, url = linuxArtifactName, "/installer?channel="+rel.Channel+"&platform=linux"
 	}
-	art, err := h.st.Q().GetArtifact(ctx, sqlc.GetArtifactParams{ReleaseID: rel.ID, Name: artifact})
+	art, err := h.st.Q().GetArtifactMeta(ctx, sqlc.GetArtifactMetaParams{ReleaseID: rel.ID, Name: artifact})
 	if err != nil {
 		slog.Warn("update: platform artifact missing; not offering",
 			"version", rel.Version, "platform", platform, "err", err)

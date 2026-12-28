@@ -48,8 +48,9 @@ func (h *handlers) shellStart(w http.ResponseWriter, r *http.Request) {
 	case req.Cols < 1 || req.Cols > shellDimMax, req.Rows < 1 || req.Rows > shellDimMax:
 		respondError(w, proto.Err(400, proto.CodeInternal, "cols/rows must be 1-1000"))
 		return
-	case req.Shell != "" && req.Shell != "pwsh" && req.Shell != "powershell":
-		respondError(w, proto.Err(400, proto.CodeInternal, "shell must be pwsh or powershell"))
+	case req.Shell != "" && req.Shell != "pwsh" && req.Shell != "powershell" &&
+		req.Shell != "bash" && req.Shell != "sh" && req.Shell != "zsh":
+		respondError(w, proto.Err(400, proto.CodeInternal, "shell must be pwsh, powershell, bash, sh, or zsh"))
 		return
 	}
 	params, err := json.Marshal(proto.ShellParams{

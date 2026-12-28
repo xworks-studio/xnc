@@ -18,13 +18,19 @@ type nodeRef struct {
 	Cluster string
 }
 
+// Label 返回用于展示的节点标识（UUID 直传时 Name 为空，回退 ID）。
+func (r nodeRef) Label() string {
+	if r.Name != "" {
+		return r.Name
+	}
+	return r.ID
+}
+
 var uuidRe = regexp.MustCompile(
 	`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
 // resolveNode: UUIDs pass through (no list round trip, Name/Cluster empty);
-// other args are matched against node names via the list endpoint. Ambiguous
-// names error with the candidates listed (sorted by cluster then id) so
-// callers need no extra node-list round trip.
+// "cluster/name" matches cluster name + node name; other args match node name.
 func resolveNode(cl *Client, arg string) (nodeRef, *proto.APIError) {
 	if uuidRe.MatchString(arg) {
 		return nodeRef{ID: arg}, nil
@@ -33,9 +39,14 @@ func resolveNode(cl *Client, arg string) (nodeRef, *proto.APIError) {
 	if e != nil {
 		return nodeRef{}, e
 	}
+	clusterFilter, nameFilter, hasSlash := strings.Cut(arg, "/")
 	var matches []nodeDTO
 	for _, n := range nodes {
-		if n.Name == arg {
+		if hasSlash {
+			if n.Cluster == clusterFilter && n.Name == nameFilter {
+				matches = append(matches, n)
+			}
+		} else if n.Name == arg {
 			matches = append(matches, n)
 		}
 	}

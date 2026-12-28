@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -34,6 +35,7 @@ import (
 	"xnc/server/internal/config"
 	"xnc/server/internal/db"
 	"xnc/server/internal/db/sqlc"
+	"xnc/server/internal/ratelimit"
 )
 
 const (
@@ -45,9 +47,12 @@ const (
 )
 
 // relayConn 一台在线 relay 的控制连接 + 内存画像。
+// 锁序：元数据字段（status/region/maxSess/maxMbps/endpoints/lastBeat/stats/
+// liveSess/probeFails/drift）统一受 Manager.mu 保护；sendMu 仅串行化 WS 写
+// I/O，严禁在持有 Manager.mu 时调用 sendRaw（避免慢连接 10s 写超时阻塞池）。
 type relayConn struct {
 	id        string
-	status    string // DB status 的内存镜像（管理端流转时同步）
+	status    string // DB status 的内存镜像（Manager.mu 保护）
 	region    string
 	maxSess   int
 	maxMbps   int
@@ -55,6 +60,7 @@ type relayConn struct {
 
 	sendMu sync.Mutex
 	send   func(proto.Message) error
+	close  func()
 
 	lastBeat time.Time
 	stats    proto.RelayStats
@@ -91,10 +97,11 @@ type Manager struct {
 	conns      map[string]*relayConn // relayID → conn
 	sticky     map[string]string     // nodeID → relayID（媒体分配粘性）
 	dataSticky map[string]string     // nodeID → relayID（会话数据面粘性，
-	                                  // 仅含宣告 sdata 的 relay，独立于媒体）
+	                                 // 仅含宣告 sdata 的 relay，独立于媒体）
 
-	stop chan struct{}
-	once sync.Once
+	connectLimit *ratelimit.Limiter
+	stop         chan struct{}
+	once         sync.Once
 }
 
 // New 构造池管理器；signingPubkey 为 server 票据签名公钥（hex），经
@@ -105,12 +112,17 @@ func New(st *db.Store, cfg config.Config, log *slog.Logger, signingPubkey string
 	for _, k := range cfg.RTVRelayAllowlist {
 		allow[normalizeHex(k)] = true
 	}
+	var rl *ratelimit.Limiter
+	if cfg.RateLimitEnabled {
+		rl = ratelimit.New(30, time.Minute)
+	}
 	return &Manager{
 		st: st, cfg: cfg, log: log, allow: allow, pubkey: signingPubkey,
 		touch: touch, notifyClose: notifyClose,
 		conns:      map[string]*relayConn{}, sticky: map[string]string{},
-		dataSticky: map[string]string{},
-		stop:       make(chan struct{}),
+		dataSticky:   map[string]string{},
+		connectLimit: rl,
+		stop:         make(chan struct{}),
 	}
 }
 
@@ -120,6 +132,17 @@ func (m *Manager) Start() { go m.probeLoop() }
 // Stop 停后台循环并断开全部控制连接。
 func (m *Manager) Stop() {
 	m.once.Do(func() { close(m.stop) })
+	m.mu.Lock()
+	conns := make([]*relayConn, 0, len(m.conns))
+	for _, c := range m.conns {
+		conns = append(conns, c)
+	}
+	m.mu.Unlock()
+	for _, c := range conns {
+		if c.close != nil {
+			c.close()
+		}
+	}
 }
 
 // ---------------- 控制连接（/api/relay/connect） ----------------
@@ -128,6 +151,10 @@ func (m *Manager) Stop() {
 // 注册公钥的挑战-应答，无 JWT）。
 func (m *Manager) Handler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if m.connectLimit != nil && !m.connectLimit.Allow(r.RemoteAddr) {
+			http.Error(w, "too many connections", http.StatusTooManyRequests)
+			return
+		}
 		c, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			return
@@ -137,22 +164,67 @@ func (m *Manager) Handler() http.HandlerFunc {
 }
 
 // serveRelay 一个 relay 控制连接的全生命周期：
-//  1. RELAY_REGISTER（pubkey 幂等入库 + 准入判定）
+//  1. 读取并校验 RELAY_REGISTER（仅只读查库，绝不在验签前写库）
 //  2. CHALLENGE / RELAY_CHALLENGE_RESPONSE（证明私钥持有）
-//  3. 服务循环（HEARTBEAT/STATS/RECONCILE；心跳/统计刷新判活）
+//  3. 验签通过后再 UpsertRelay + 准入判定
+//  4. 服务循环（HEARTBEAT/STATS/RECONCILE；心跳/统计刷新判活）
 func (m *Manager) serveRelay(c *websocket.Conn) {
+	connCtx, connCancel := context.WithCancel(context.Background())
+	defer connCancel()
 	defer c.CloseNow()
 	c.SetReadLimit(64 * 1024)
 
-	// ① 注册（首帧，60s 内到达）。
-	reg, pub, row, fresh, err := m.register(c)
+	stopWatch := make(chan struct{})
+	defer close(stopWatch)
+	go func() {
+		select {
+		case <-m.stop:
+			connCancel()
+			_ = c.CloseNow()
+		case <-stopWatch:
+		}
+	}()
+
+	// ① 读取首帧 RELAY_REGISTER（60s 内到达，只读查库）。
+	reg, pub, relayID, isFresh, err := m.prepareRegister(c)
 	if err != nil {
 		m.log.Warn("rtvpool: register rejected", "err", err)
 		return
 	}
+
+	// ② 挑战-应答（agentws 同构：对 nonce b64 串签名——先于任何 DB 写）。
+	nonce := make([]byte, 32)
+	if _, err := rand.Read(nonce); err != nil {
+		return
+	}
+	nonceStr := base64.RawStdEncoding.EncodeToString(nonce)
+	send := func(msg proto.Message) error {
+		b, err := json.Marshal(msg)
+		if err != nil {
+			return err
+		}
+		wctx, wcancel := context.WithTimeout(connCtx, 10*time.Second)
+		defer wcancel()
+		return c.Write(wctx, websocket.MessageText, b)
+	}
+	// RelayID 随挑战回传：首注册时 relay 尚不知被分配的 id。
+	if send(proto.Message{Type: proto.TypeChallenge,
+		Payload: mustJSON(proto.Challenge{Nonce: nonceStr, RelayID: relayID})}) != nil {
+		return
+	}
+	if !m.challengeOK(connCtx, c, relayID, pub, nonceStr) {
+		m.log.Warn("rtvpool: challenge failed", "id", relayID)
+		return
+	}
+
+	// ③ 验签通过后再写库（防未认证灌库与覆盖活跃 relay 记录）。
+	row, fresh, err := m.commitRegister(relayID, reg, isFresh)
+	if err != nil {
+		m.log.Warn("rtvpool: register commit failed", "id", relayID, "err", err)
+		return
+	}
 	status := row.Status
 	if fresh {
-		// 准入两路：allowlist 命中即 active；否则 pending 待审批。
 		if m.allow[normalizeHex(reg.PublicKey)] {
 			status = "active"
 		} else {
@@ -166,43 +238,16 @@ func (m *Manager) serveRelay(c *websocket.Conn) {
 	}
 	m.log.Info("rtvpool: relay registered", "id", row.ID, "status", status, "fresh", fresh)
 
-	// ② 挑战-应答（agentws 同构：对 nonce b64 串签名）。
-	nonce := make([]byte, 32)
-	if _, err := rand.Read(nonce); err != nil {
-		return
-	}
-	nonceStr := base64.RawStdEncoding.EncodeToString(nonce)
-	send := func(msg proto.Message) error {
-		b, err := json.Marshal(msg)
-		if err != nil {
-			return err
-		}
-		wctx, wcancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer wcancel()
-		return c.Write(wctx, websocket.MessageText, b)
-	}
-	// RelayID 随挑战回传：首注册时 relay 尚不知被分配的 id。
-	if send(proto.Message{Type: proto.TypeChallenge,
-		Payload: mustJSON(proto.Challenge{Nonce: nonceStr, RelayID: row.ID})}) != nil {
-		return
-	}
-	if !m.challengeOK(c, row.ID, pub, nonceStr) {
-		m.log.Warn("rtvpool: challenge failed", "id", row.ID)
-		return
-	}
-
-	// ③ 注册连接 + 服务循环（pending 状态也维持连接——管理端审批后
-	// 无需重连即可参与分配）。
+	// ④ 注册连接 + 服务循环（pending 状态也维持连接）。
 	conn := &relayConn{
 		id: row.ID, status: status, region: reg.Region,
 		maxSess: reg.MaxSessions, maxMbps: reg.MaxMbpsOut,
 		endpoints: reg.Endpoints, lastBeat: time.Now(),
-		send: send,
+		send:  send,
+		close: func() { connCancel(); _ = c.CloseNow() },
 	}
-	// 下发音票公钥：relay 离线验票的信任根（relay-plane spec §3.4 的
-	// RELAY_CONFIG；P1 认证后立即一次，轮换推送留 P2）。
 	if m.pubkey != "" {
-		_ = send(proto.Message{Type: proto.TypeRelayConfig,
+		_ = conn.sendRaw(proto.Message{Type: proto.TypeRelayConfig,
 			Payload: mustJSON(proto.RelayConfig{SigningPubkeys: []string{m.pubkey}})})
 	}
 	m.attach(conn)
@@ -210,7 +255,7 @@ func (m *Manager) serveRelay(c *websocket.Conn) {
 	m.log.Info("rtvpool: relay authenticated", "id", row.ID)
 
 	for {
-		rctx, rcancel := context.WithTimeout(context.Background(), heartbeatWait)
+		rctx, rcancel := context.WithTimeout(connCtx, heartbeatWait)
 		typ, data, err := c.Read(rctx)
 		rcancel()
 		if err != nil {
@@ -228,26 +273,25 @@ func (m *Manager) serveRelay(c *websocket.Conn) {
 		case proto.TypeRelayHeartbeat:
 			var hb proto.RelayHeartbeat
 			if msg.Decode(&hb) == nil {
-				conn.sendMu.Lock()
-				conn.drift = time.Since(time.Unix(hb.ClockUnix, 0))
+				d := time.Since(time.Unix(hb.ClockUnix, 0))
+				m.mu.Lock()
+				conn.drift = d
 				conn.lastBeat = time.Now()
-				conn.sendMu.Unlock()
-				if d := conn.driftSnapshot(); d > driftLimit || d < -driftLimit {
+				m.mu.Unlock()
+				if d > driftLimit || d < -driftLimit {
 					m.log.Warn("rtvpool: relay clock drift exceeds limit, skipping assignment",
 						"id", conn.id, "drift", d.String())
 				}
 			}
 			m.touchDB(conn.id)
-			_ = send(proto.Message{Type: proto.TypeRelayHeartbeatAck})
+			_ = conn.sendRaw(proto.Message{Type: proto.TypeRelayHeartbeatAck})
 		case proto.TypeRelayStats:
 			var st proto.RelayStats
 			if msg.Decode(&st) == nil {
-				conn.sendMu.Lock()
+				m.mu.Lock()
 				conn.stats = st
 				conn.lastBeat = time.Now()
-				conn.sendMu.Unlock()
-				// 代触碰活跃会话（粘合 + idle 治理；10s 粒度 << 60s
-				// opening / 5m idle，时序安全）。
+				m.mu.Unlock()
 				if m.touch != nil {
 					for _, sid := range st.ActiveSids {
 						m.touch(sid)
@@ -257,20 +301,17 @@ func (m *Manager) serveRelay(c *websocket.Conn) {
 		case proto.TypeRelayReconcile:
 			var rc proto.RelayReconcile
 			if msg.Decode(&rc) == nil {
-				conn.sendMu.Lock()
+				m.mu.Lock()
 				conn.liveSess = len(rc.Live)
 				conn.lastBeat = time.Now()
-				conn.sendMu.Unlock()
+				m.mu.Unlock()
 			}
 		case proto.TypeRelaySessionClosed:
-			// 会话数据腿终局（Stage B）：relay 泵的 peer-disconnect 等价
-			// 信号 → session manager NotifyClose（幂等；rid 校验由票据/
-			// conn 归属天然保证——只有持有该会话的 relay 会报）。
 			var cl proto.RelaySessionClosed
 			if msg.Decode(&cl) == nil && cl.SessionID != "" {
-				conn.sendMu.Lock()
+				m.mu.Lock()
 				conn.lastBeat = time.Now()
-				conn.sendMu.Unlock()
+				m.mu.Unlock()
 				if m.notifyClose != nil {
 					m.notifyClose(cl.SessionID, orDefault(cl.Reason, "peer-disconnect"))
 				}
@@ -289,52 +330,58 @@ func orDefault(s, d string) string {
 	return s
 }
 
-// register 处理首帧 RELAY_REGISTER：校验 pubkey、幂等入库（新 relay 分配
-// rl-<8hex>），返回（注册载荷、公钥、DB 行、是否首次）。
-func (m *Manager) register(c *websocket.Conn) (proto.RelayRegister, ed25519.PublicKey, sqlc.Relay, bool, error) {
+// prepareRegister 仅读取首帧 RELAY_REGISTER 并做只读查询/生成临时 ID，
+// 绝不在 Ed25519 挑战-应答通过前写 PostgreSQL。
+func (m *Manager) prepareRegister(c *websocket.Conn) (proto.RelayRegister, ed25519.PublicKey, string, bool, error) {
 	var zero proto.RelayRegister
 	ctxReg, cancelReg := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancelReg()
 	_, data, err := c.Read(ctxReg)
 	if err != nil {
-		return zero, nil, sqlc.Relay{}, false, err
+		return zero, nil, "", false, err
 	}
 	var msg proto.Message
 	if json.Unmarshal(data, &msg) != nil || msg.Type != proto.TypeRelayRegister {
-		return zero, nil, sqlc.Relay{}, false, fmt.Errorf("first frame must be RELAY_REGISTER")
+		return zero, nil, "", false, fmt.Errorf("first frame must be RELAY_REGISTER")
 	}
 	var reg proto.RelayRegister
 	if msg.Decode(&reg) != nil {
-		return zero, nil, sqlc.Relay{}, false, fmt.Errorf("bad register payload")
+		return zero, nil, "", false, fmt.Errorf("bad register payload")
 	}
 	pub, err := decodePubkey(reg.PublicKey)
 	if err != nil {
-		return zero, nil, sqlc.Relay{}, false, err
+		return zero, nil, "", false, err
 	}
 
 	ctxDB, cancelDB := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelDB()
 	pubHex := normalizeHex(reg.PublicKey)
-	// 已注册（按 id 或 pubkey）→ 画像刷新、保持既有 status。
 	if reg.RelayID != "" {
 		if row, err := m.st.Q().GetRelay(ctxDB, reg.RelayID); err == nil {
 			if row.Pubkey != pubHex {
-				return zero, nil, sqlc.Relay{}, false, fmt.Errorf("relay id bound to another pubkey")
+				return zero, nil, "", false, fmt.Errorf("relay id bound to another pubkey")
 			}
-			row, err := m.upsertRow(ctxDB, row.ID, reg)
-			return reg, pub, row, false, err
+			return reg, pub, row.ID, false, nil
 		}
 	}
 	if row, err := m.st.Q().GetRelayByPubkey(ctxDB, pubHex); err == nil {
-		row, err := m.upsertRow(ctxDB, row.ID, reg)
-		return reg, pub, row, false, err
+		return reg, pub, row.ID, false, nil
 	}
 	id, err := newRelayID()
 	if err != nil {
-		return zero, nil, sqlc.Relay{}, false, err
+		return zero, nil, "", false, err
 	}
+	return reg, pub, id, true, nil
+}
+
+func (m *Manager) commitRegister(id string, reg proto.RelayRegister, isFresh bool) (sqlc.Relay, bool, error) {
+	ctxDB, cancelDB := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelDB()
 	row, err := m.upsertRow(ctxDB, id, reg)
-	return reg, pub, row, true, err
+	if err != nil {
+		return sqlc.Relay{}, false, err
+	}
+	return row, isFresh, nil
 }
 
 func (m *Manager) upsertRow(ctx context.Context, id string, reg proto.RelayRegister) (sqlc.Relay, error) {
@@ -346,8 +393,8 @@ func (m *Manager) upsertRow(ctx context.Context, id string, reg proto.RelayRegis
 	})
 }
 
-func (m *Manager) challengeOK(c *websocket.Conn, relayID string, pub ed25519.PublicKey, nonceStr string) bool {
-	ctxCh, cancelCh := context.WithTimeout(context.Background(), 30*time.Second)
+func (m *Manager) challengeOK(parent context.Context, c *websocket.Conn, relayID string, pub ed25519.PublicKey, nonceStr string) bool {
+	ctxCh, cancelCh := context.WithTimeout(parent, 30*time.Second)
 	defer cancelCh()
 	_, data, err := c.Read(ctxCh)
 	if err != nil {
@@ -362,15 +409,19 @@ func (m *Manager) challengeOK(c *websocket.Conn, relayID string, pub ed25519.Pub
 	return ed25519.Verify(pub, []byte(nonceStr), cr.Signature)
 }
 
-// attach/detach 连接表维护（同 relay 重连 = 顶替旧连接）。
+// attach/detach 连接表维护（同 relay 重连 = 锁外通知并关闭旧连接）。
 func (m *Manager) attach(c *relayConn) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if old := m.conns[c.id]; old != nil {
+	old := m.conns[c.id]
+	m.conns[c.id] = c
+	m.mu.Unlock()
+	if old != nil {
 		_ = old.sendRaw(proto.Message{Type: proto.TypeError,
 			Payload: mustJSON(proto.ErrorPayload{Code: "REPLACED", Message: "new connection for this relay"})})
+		if old.close != nil {
+			old.close()
+		}
 	}
-	m.conns[c.id] = c
 }
 
 func (m *Manager) detach(c *relayConn) {
@@ -387,31 +438,31 @@ func (c *relayConn) sendRaw(msg proto.Message) error {
 	return c.send(msg)
 }
 
-func (c *relayConn) driftSnapshot() time.Duration {
-	c.sendMu.Lock()
-	defer c.sendMu.Unlock()
-	return c.drift
-}
-
 // RelayStatusChanged 管理端状态流转回调（api.relayPool 接口）。
 func (m *Manager) RelayStatusChanged(id, status string) {
 	m.mu.Lock()
 	conn := m.conns[id]
+	if conn != nil {
+		conn.status = status
+	}
 	if status == "retired" {
 		for node, rid := range m.sticky {
 			if rid == id {
 				delete(m.sticky, node)
 			}
 		}
+		for node, rid := range m.dataSticky {
+			if rid == id {
+				delete(m.dataSticky, node)
+			}
+		}
 	}
 	m.mu.Unlock()
-	if conn != nil {
-		conn.sendMu.Lock()
-		conn.status = status
-		conn.sendMu.Unlock()
-		if status == "retired" {
-			_ = conn.sendRaw(proto.Message{Type: proto.TypeError,
-				Payload: mustJSON(proto.ErrorPayload{Code: "RETIRED", Message: "relay retired by admin"})})
+	if conn != nil && status == "retired" {
+		_ = conn.sendRaw(proto.Message{Type: proto.TypeError,
+			Payload: mustJSON(proto.ErrorPayload{Code: "RETIRED", Message: "relay retired by admin"})})
+		if conn.close != nil {
+			conn.close()
 		}
 	}
 }
@@ -445,10 +496,15 @@ func (m *Manager) SessionGrant(relayID, node, sessionID, holder string) {
 
 // ---------------- 分配（node-sticky + 负载打分） ----------------
 
-// Assign 为节点选择中继：sticky 命中且仍合格 → 沿用（host 张票字节等值、
-// core 不换血的前提）；否则在合格集内挑负载最低者。空 = 池无合格者
-// （调用方回落 relay-0）。
+// Assign 为节点选择中继（无区域偏好）：委托 AssignPreferred。
 func (m *Manager) Assign(nodeID string) (Assignment, bool) {
+	return m.AssignPreferred(nodeID, "")
+}
+
+// AssignPreferred 为节点选择中继：sticky 命中且仍合格 → 沿用（host 张票
+// 字节等值、core 不换血的前提）；否则在合格集内挑有效评分（综合会话/带宽
+// 与区域亲和）最低者。空 = 池无合格者（调用方回落 relay-0）。
+func (m *Manager) AssignPreferred(nodeID, preferRegion string) (Assignment, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now()
@@ -468,22 +524,21 @@ func (m *Manager) Assign(nodeID string) (Assignment, bool) {
 			}
 		}
 	}
-	best := eligible[0]
-	bestLoad := best.loadNormLocked()
-	for _, c := range eligible[1:] {
-		if l := c.loadNormLocked(); l < bestLoad {
-			best, bestLoad = c, l
-		}
-	}
+	best := pickBestRelay(eligible, preferRegion)
 	m.sticky[nodeID] = best.id
 	return best.assignmentLocked(), true
 }
 
-// AssignData 为节点的会话数据面（exec/shell/file/tunnel，Stage B）选
+// AssignData 为节点的会话数据面选 relay（无区域偏好）：委托 AssignDataPreferred。
+func (m *Manager) AssignData(nodeID string) (Assignment, bool) {
+	return m.AssignDataPreferred(nodeID, "")
+}
+
+// AssignDataPreferred 为节点的会话数据面（exec/shell/file/tunnel，Stage B）选
 // relay：仅考虑宣告了 sdata 端点的合格 relay；粘性独立于媒体分配（媒体
 // 可用任意 relay，数据面必须有域名端点——两类可用集不同，混用会把 exec
 // 锁死在无 sdata 的 sticky 上）。空 = 无可用（主站旧路径）。
-func (m *Manager) AssignData(nodeID string) (Assignment, bool) {
+func (m *Manager) AssignDataPreferred(nodeID, preferRegion string) (Assignment, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now()
@@ -503,15 +558,20 @@ func (m *Manager) AssignData(nodeID string) (Assignment, bool) {
 			}
 		}
 	}
-	best := eligible[0]
-	bestLoad := best.loadNormLocked()
-	for _, c := range eligible[1:] {
-		if l := c.loadNormLocked(); l < bestLoad {
-			best, bestLoad = c, l
-		}
-	}
+	best := pickBestRelay(eligible, preferRegion)
 	m.dataSticky[nodeID] = best.id
 	return best.assignmentLocked(), true
+}
+
+func pickBestRelay(eligible []*relayConn, preferRegion string) *relayConn {
+	best := eligible[0]
+	bestScore := best.effectiveScoreLocked(preferRegion)
+	for _, c := range eligible[1:] {
+		if s := c.effectiveScoreLocked(preferRegion); s < bestScore {
+			best, bestScore = c, s
+		}
+	}
+	return best
 }
 
 // hasSdata 端点表含可用的会话数据端点。
@@ -527,15 +587,11 @@ func hasSdata(eps []proto.EndpointDesc) bool {
 func (c *relayConn) assignmentLocked() Assignment {
 	eps := make([]proto.EndpointDesc, len(c.endpoints))
 	copy(eps, c.endpoints)
-	c.sendMu.Lock()
-	region := c.region
-	c.sendMu.Unlock()
-	return Assignment{RelayID: c.id, Region: region, Endpoints: eps}
+	return Assignment{RelayID: c.id, Region: c.region, Endpoints: eps}
 }
 
 // eligibleLocked 合格 = active + 判活窗口内有心跳 + 探测连败 <2 + 时钟
-// 漂移在阈内。调用方持 Manager.mu（画像字段另有 sendMu，读近似即可——
-// 状态翻转的瞬时不一致只影响一次分配选择，无害）。
+// 漂移在阈内。所有字段均受 Manager.mu 保护，无数据竞争。
 func (c *relayConn) eligibleLocked(now time.Time) bool {
 	if c.status != "active" || c.probeFails >= 2 {
 		return false
@@ -546,14 +602,46 @@ func (c *relayConn) eligibleLocked(now time.Time) bool {
 	return now.Sub(c.lastBeat) < heartbeatWait
 }
 
-// loadNormLocked 负载归一化：容量声明缺省（0）= 不参与容量维度（0 负载）。
-// 打分口径 = sessions/maxSessions（spec §6：mbpsOut 为二级维度，stats
-// 上报稳定后再启用）。
+// loadNormLocked 多维负载归一化：同时考量 sessions/maxSessions 与
+// mbpsOut/maxMbpsOut；二者均声明时取瓶颈维度为主导 + 0.1*次维度平滑破平
+// （防止高码率桌面打满出口带宽却因会话数偏低仍被选中）。均未声明返回 0。
 func (c *relayConn) loadNormLocked() float64 {
-	if c.maxSess > 0 {
-		return float64(c.stats.Sessions) / float64(c.maxSess)
+	var sessRatio, mbpsRatio float64
+	hasSess := c.maxSess > 0
+	if hasSess {
+		sessRatio = float64(c.stats.Sessions) / float64(c.maxSess)
+	}
+	hasMbps := c.maxMbps > 0
+	if hasMbps {
+		mbpsRatio = c.stats.MbpsOut / float64(c.maxMbps)
+	}
+	if hasSess && hasMbps {
+		hi, lo := sessRatio, mbpsRatio
+		if lo > hi {
+			hi, lo = lo, hi
+		}
+		return hi + 0.1*lo
+	}
+	if hasSess {
+		return sessRatio
+	}
+	if hasMbps {
+		return mbpsRatio
 	}
 	return 0
+}
+
+// effectiveScoreLocked 在负载分基础上叠加区域亲和加权：同区域且未接近
+// 饱和（<0.85）时给予 -0.15 优先分，避免跨区绕行同时在高压时自动溢出。
+func (c *relayConn) effectiveScoreLocked(preferRegion string) float64 {
+	base := c.loadNormLocked()
+	if preferRegion != "" && strings.EqualFold(c.region, preferRegion) && base < 0.85 {
+		if base <= 0.15 {
+			return 0
+		}
+		return base - 0.15
+	}
+	return base
 }
 
 // ---------------- 健康探测 ----------------
@@ -589,7 +677,6 @@ func (m *Manager) probeOnce() {
 		ok := rtv.ProbeHostLeg(t.addr, probeTimeout)
 		m.mu.Lock()
 		if c := m.conns[t.id]; c != nil {
-			c.sendMu.Lock()
 			if ok {
 				if c.probeFails >= 2 {
 					m.log.Info("rtvpool: relay host leg recovered", "id", t.id)
@@ -602,7 +689,6 @@ func (m *Manager) probeOnce() {
 						"id", t.id, "addr", t.addr)
 				}
 			}
-			c.sendMu.Unlock()
 		}
 		m.mu.Unlock()
 	}
@@ -620,16 +706,15 @@ func (m *Manager) Snapshot() []map[string]any {
 	defer m.mu.Unlock()
 	out := []map[string]any{}
 	for _, c := range m.conns {
-		c.sendMu.Lock()
 		out = append(out, map[string]any{
 			"id": c.id, "region": c.region, "status": c.status, "online": true,
 			"probeFails":   c.probeFails,
 			"clockDriftMs": c.drift.Milliseconds(),
+			"loadScore":    c.loadNormLocked(),
 			"stats":        c.stats,
 			"liveSessions": c.liveSess,
 			"lastBeat":     c.lastBeat.Format(time.RFC3339),
 		})
-		c.sendMu.Unlock()
 	}
 	return out
 }

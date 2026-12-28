@@ -3,6 +3,8 @@ package ipc
 import (
 	"bytes"
 	"encoding/hex"
+	"io"
+	"net"
 	"testing"
 )
 
@@ -54,4 +56,81 @@ func TestHelloPayloadRoundTrip(t *testing.T) {
 			t.Fatalf("%s: want error", tc.name)
 		}
 	}
+}
+
+func TestMutualHandshake(t *testing.T) {
+	secret := []byte("0123456789abcdef0123456789abcdef")
+
+	t.Run("ok", func(t *testing.T) {
+		c, s := net.Pipe()
+		defer c.Close()
+		defer s.Close()
+
+		srvErr := make(chan error, 1)
+		var srvPeer uint32
+		go func() {
+			var err error
+			srvPeer, err = ServerHandshake(s, secret, 2002)
+			srvErr <- err
+		}()
+		cliPeer, err := ClientHandshake(c, secret, 1001)
+		if err != nil {
+			t.Fatalf("client handshake: %v", err)
+		}
+		if err := <-srvErr; err != nil {
+			t.Fatalf("server handshake: %v", err)
+		}
+		if cliPeer != 2002 || srvPeer != 1001 {
+			t.Fatalf("peer PIDs mismatch: cliPeer=%d srvPeer=%d", cliPeer, srvPeer)
+		}
+	})
+
+	t.Run("wrong secret", func(t *testing.T) {
+		c, s := net.Pipe()
+		defer c.Close()
+		defer s.Close()
+
+		srvErr := make(chan error, 1)
+		go func() {
+			_, err := ServerHandshake(s, []byte("wrong-secret-0123456789abcdef012"), 2002)
+			srvErr <- err
+			_ = s.Close()
+		}()
+		if _, err := ClientHandshake(c, secret, 1001); err == nil {
+			t.Fatal("client handshake should fail on wrong secret")
+		}
+		_ = c.Close() // 立即关客户端，防止 ServerHandshake 阻塞在 ReadFrame(s) 死锁
+		if err := <-srvErr; err == nil && err != io.EOF {
+			t.Fatal("server handshake should fail on wrong secret")
+		}
+	})
+
+	t.Run("tampered proof frame", func(t *testing.T) {
+		c, s := net.Pipe()
+		defer c.Close()
+		defer s.Close()
+
+		srvErr := make(chan error, 1)
+		go func() {
+			_, err := ServerHandshake(s, secret, 2002)
+			srvErr <- err
+			_ = s.Close()
+		}()
+		myNonce := NewNonce()
+		if err := WriteFrame(c, &Frame{MessageType: MsgHello, Payload: EncodeHello(1001, myNonce)}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadFrame(c); err != nil {
+			t.Fatal(err)
+		}
+		bad := make([]byte, ProofSize)
+		bad[0] = 0xAA
+		if err := WriteFrame(c, &Frame{MessageType: MsgProof, Payload: EncodeProof(bad)}); err != nil {
+			t.Fatal(err)
+		}
+		_ = c.Close()
+		if err := <-srvErr; err == nil {
+			t.Fatal("server handshake should reject tampered proof")
+		}
+	})
 }

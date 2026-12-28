@@ -189,5 +189,3 @@ func dial(cmd *cobra.Command, needToken bool) (*Client, string) {
 	}
 	return NewClient(resolveServer(cmd, cfg), token), ""
 }
-
-// aliasCmd 返回一个使用不同名称的命令浅拷贝（共享 RunE 与 flags）。

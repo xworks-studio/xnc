@@ -64,6 +64,13 @@ func newFakeGH(t *testing.T, tagsNewestFirst []string) *fakeGH {
 				{Name: name, URL: f.srv.URL + "/dl/" + name, Size: int64(len(f.contents[name]))},
 				{Name: name + ".sha256", URL: f.srv.URL + "/dl/" + name + ".sha256", Size: 80},
 			}
+			linName := "xnc-linux-amd64-" + versionOf(tn) + ".tar.gz"
+			if data, ok := f.contents[linName]; ok {
+				as = append(as,
+					asset{Name: linName, URL: f.srv.URL + "/dl/" + linName, Size: int64(len(data))},
+					asset{Name: linName + ".sha256", URL: f.srv.URL + "/dl/" + linName + ".sha256", Size: 80},
+				)
+			}
 			out = append(out, map[string]any{
 				"tag_name": tn, "body": "release " + tn, "draft": draft, "assets": as,
 			})
@@ -110,6 +117,26 @@ func (f *fakeGH) addInstaller(tag string, mangle bool) string {
 		sumHex = "ff" + sumHex[2:]
 	}
 	f.contents[name+".sha256"] = []byte(sumHex + "  " + name)
+	return name
+}
+
+// addLinuxTarball — 注入某 tag 的 Linux tar.gz 资产与 .sha256 边车。
+func (f *fakeGH) addLinuxTarball(tag string, mangle, badMagic bool) string {
+	name := "xnc-linux-amd64-" + versionOf(tag) + ".tar.gz"
+	magic := []byte{0x1f, 0x8b, 0x08, 0x00}
+	if badMagic {
+		magic = []byte("PK\x03\x04")
+	}
+	data := append(magic, []byte("fake linux tarball for "+tag)...)
+	f.mu.Lock()
+	f.contents[name] = data
+	sum := sha256.Sum256(data)
+	sumHex := hex.EncodeToString(sum[:])
+	if mangle {
+		sumHex = "ee" + sumHex[2:]
+	}
+	f.contents[name+".sha256"] = []byte(sumHex + "  " + name)
+	f.mu.Unlock()
 	return name
 }
 
@@ -249,4 +276,74 @@ func TestSyncIgnoresForeignTagsAndDrafts(t *testing.T) {
 	rel, err := st.Q().GetLatestReleaseByChannel(t.Context(), "stable")
 	require.NoError(t, err)
 	require.Equal(t, "1.0.0", rel.Version)
+}
+
+func TestSyncOnceDualPlatformWindowsAndLinux(t *testing.T) {
+	st := db.OpenTestStore(t)
+	f := newFakeGH(t, []string{"v2.0.0"})
+	winName := f.addInstaller("v2.0.0", false)
+	linName := f.addLinuxTarball("v2.0.0", false, false)
+
+	s := newTestSyncer(t, st, f)
+	require.NoError(t, s.syncOnce(context.Background()))
+
+	rel, err := st.Q().GetLatestReleaseByChannel(t.Context(), "stable")
+	require.NoError(t, err)
+	require.Equal(t, "2.0.0", rel.Version)
+
+	winArt, err := st.Q().GetArtifact(t.Context(), sqlc.GetArtifactParams{ReleaseID: rel.ID, Name: setupArtifactName})
+	require.NoError(t, err)
+	require.Equal(t, f.contents[winName], winArt.Data)
+
+	linArt, err := st.Q().GetArtifact(t.Context(), sqlc.GetArtifactParams{ReleaseID: rel.ID, Name: linuxArtifactName})
+	require.NoError(t, err)
+	require.Equal(t, f.contents[linName], linArt.Data)
+}
+
+func TestSyncOnceBackfillsMissingLinuxArtifact(t *testing.T) {
+	st := db.OpenTestStore(t)
+	f := newFakeGH(t, []string{"v2.1.0"})
+	winName := f.addInstaller("v2.1.0", false)
+
+	s := newTestSyncer(t, st, f)
+	require.NoError(t, s.syncOnce(context.Background()))
+	rel, err := st.Q().GetLatestReleaseByChannel(t.Context(), "stable")
+	require.NoError(t, err)
+	_, err = st.Q().GetArtifactMeta(t.Context(), sqlc.GetArtifactMetaParams{ReleaseID: rel.ID, Name: linuxArtifactName})
+	require.Error(t, err)
+
+	// 远端补上传 Linux 制品并清 ETag，应仅下载 Linux，不重下 setup.exe。
+	linName := f.addLinuxTarball("v2.1.0", false, false)
+	s.etag = ""
+	require.NoError(t, s.syncOnce(context.Background()))
+
+	linArt, err := st.Q().GetArtifact(t.Context(), sqlc.GetArtifactParams{ReleaseID: rel.ID, Name: linuxArtifactName})
+	require.NoError(t, err)
+	require.Equal(t, f.contents[linName], linArt.Data)
+	dl := f.snapshotDownloads()
+	require.Equal(t, 1, dl[winName], "setup.exe must not be re-downloaded during linux backfill")
+	require.Equal(t, 1, dl[linName])
+}
+
+func TestSyncOnceRejectsBadLinuxArtifact(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		mangle   bool
+		badMagic bool
+	}{
+		{"mangled-sha", true, false},
+		{"bad-gzip-magic", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := db.OpenTestStore(t)
+			f := newFakeGH(t, []string{"v2.2.0"})
+			f.addInstaller("v2.2.0", false)
+			f.addLinuxTarball("v2.2.0", tc.mangle, tc.badMagic)
+
+			s := newTestSyncer(t, st, f)
+			require.NoError(t, s.syncOnce(context.Background()))
+			_, err := st.Q().GetReleaseByVersion(t.Context(), "2.2.0")
+			require.Error(t, err, "bad linux artifact must abort transaction without partial release")
+		})
+	}
 }

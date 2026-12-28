@@ -6,7 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"net/url"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -58,77 +58,107 @@ type fileTransferResult struct {
 	DurationMs int64  `json:"durationMs"`
 }
 
-// transferFile 执行文件上传/下载会话（SHA-256 强校验），供 CLI 与 MCP 复用。
-// onUploadProgress / onDownloadProgress 仅在非 nil 时回调（MCP 模式传 nil 保持静默）。
+// transferFile 执行流式文件上传/下载会话（SHA-256 强校验），避免全量读入内存；
+// 下载先落同目录临时文件，哈希通过后再原子重命名覆盖目标文件。
 func transferFile(ctx context.Context, cl *Client, ref nodeRef, direction, local, remote string,
-	onUploadProgress func(sent, total int), onDownloadProgress func(received int)) (*fileTransferResult, *proto.APIError) {
-	label := ref.Name
-	if label == "" {
-		label = ref.ID // UUID arg: no name resolution round trip happened
-	}
-
+	onUploadProgress func(sent, total int64), onDownloadProgress func(received int64)) (*fileTransferResult, *proto.APIError) {
+	label := ref.Label()
 	body := map[string]any{"direction": direction, "path": remote}
-	var uploadData []byte
+
+	var uploadFile *os.File
+	var uploadSize int64
 	if direction == "upload" {
-		data, err := os.ReadFile(local)
+		f, err := os.Open(local)
 		if err != nil {
 			return nil, proto.Err(2, "USAGE", err.Error())
 		}
-		if len(data) > fileMaxBytes {
+		defer f.Close()
+		fi, err := f.Stat()
+		if err != nil {
+			return nil, proto.Err(2, "USAGE", err.Error())
+		}
+		if fi.Size() > fileMaxBytes {
 			return nil, proto.Err(2, "USAGE", "file exceeds 256MB")
 		}
-		h := sha256.Sum256(data)
-		body["size"] = len(data)
-		body["sha256"] = hex.EncodeToString(h[:])
-		uploadData = data
+		hw := sha256.New()
+		n, err := io.Copy(hw, io.LimitReader(f, fileMaxBytes+1))
+		if err != nil {
+			return nil, proto.Err(2, "USAGE", err.Error())
+		}
+		if n > fileMaxBytes {
+			return nil, proto.Err(2, "USAGE", "file exceeds 256MB")
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return nil, proto.Err(250, proto.CodeInternal, err.Error())
+		}
+		body["size"] = n
+		body["sha256"] = hex.EncodeToString(hw.Sum(nil))
+		uploadFile = f
+		uploadSize = n
 	}
 
 	endpoint := "files/upload"
 	if direction == "download" {
 		endpoint = "files/download"
 	}
-	var created struct {
-		SessionID    string `json:"sessionId"`
-		Token        string `json:"token"`
-		WebsocketURL string `json:"websocketUrl"`
-	}
-	if e := cl.Do("POST", "/api/nodes/"+url.PathEscape(ref.ID)+"/"+endpoint, body, &created); e != nil {
-		return nil, e
-	}
-
-	ws, err := dialSession(cl.Base, created.WebsocketURL)
-	if err != nil {
-		return nil, proto.Err(0, "NETWORK", err.Error())
+	ws, apiErr := cl.OpenSession(ref.ID, endpoint, body)
+	if apiErr != nil {
+		return nil, apiErr
 	}
 	defer ws.CloseNow()
 	start := time.Now()
 
+	// 下载流式写入同目录临时文件 + 在线 SHA-256。
+	var dlTmp *os.File
+	var dlTmpPath string
+	var dlHash = sha256.New()
+	var dlBytes int64
+	cleanupTmp := func() {
+		if dlTmp != nil {
+			_ = dlTmp.Close()
+			dlTmp = nil
+		}
+		if dlTmpPath != "" {
+			_ = os.Remove(dlTmpPath)
+			dlTmpPath = ""
+		}
+	}
+	defer cleanupTmp()
+
+	// 上传发送协程（退出前必须等待收敛，避免进度回调与后续 stdout/stderr 输出竞争）。
+	var upDone chan struct{}
+	upCtx, cancelUp := context.WithCancel(ctx)
+	defer cancelUp()
 	if direction == "upload" {
-		go func() { // send the local file as 64KB binary chunks with progress
-			total := len(uploadData)
-			for off := 0; off < total; off += 64 * 1024 {
-				end := off + 64*1024
-				if end > total {
-					end = total
-				}
-				wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-				if err := ws.Write(wctx, websocket.MessageBinary, uploadData[off:end]); err != nil {
+		upDone = make(chan struct{})
+		go func() {
+			defer close(upDone)
+			buf := make([]byte, 64*1024)
+			var sent int64
+			for {
+				n, rerr := uploadFile.Read(buf)
+				if n > 0 {
+					wctx, cancel := context.WithTimeout(upCtx, 10*time.Second)
+					we := ws.Write(wctx, websocket.MessageBinary, buf[:n])
 					cancel()
-					return
+					if we != nil {
+						return
+					}
+					sent += int64(n)
+					if onUploadProgress != nil {
+						onUploadProgress(sent, uploadSize)
+					}
 				}
-				cancel()
-				if onUploadProgress != nil {
-					onUploadProgress(end, total)
+				if rerr != nil {
+					return
 				}
 			}
 		}()
 	}
 
-	// Main loop: accumulate binary frames (download) until a terminal
-	// FILE_RESULT / FILE_ERROR text frame (labeled break, no goto).
-	var downloaded []byte
 	var result *proto.FileResult
 	var fileErr *proto.FileError
+	var sizeErr *proto.APIError
 loop:
 	for {
 		kind, data, err := readWS(ctx, ws)
@@ -138,9 +168,32 @@ loop:
 		switch kind {
 		case "binary":
 			if direction == "download" {
-				downloaded = append(downloaded, data...)
+				if dlBytes+int64(len(data)) > fileMaxBytes {
+					sizeErr = proto.Err(246, proto.CodeFileTooLarge, "download exceeds 256MB limit")
+					break loop
+				}
+				if dlTmp == nil {
+					dir := filepath.Dir(local)
+					if err := os.MkdirAll(dir, 0o755); err != nil {
+						sizeErr = proto.Err(250, proto.CodeInternal, err.Error())
+						break loop
+					}
+					tmp, err := os.CreateTemp(dir, ".xnc-dl-*.part")
+					if err != nil {
+						sizeErr = proto.Err(250, proto.CodeInternal, err.Error())
+						break loop
+					}
+					dlTmp = tmp
+					dlTmpPath = tmp.Name()
+				}
+				if _, err := dlTmp.Write(data); err != nil {
+					sizeErr = proto.Err(250, proto.CodeInternal, err.Error())
+					break loop
+				}
+				_, _ = dlHash.Write(data)
+				dlBytes += int64(len(data))
 				if onDownloadProgress != nil {
-					onDownloadProgress(len(downloaded))
+					onDownloadProgress(dlBytes)
 				}
 			}
 		case "text":
@@ -150,7 +203,6 @@ loop:
 			}
 			switch m.Type {
 			case "FILE_BEGIN":
-				// data stream start marker (no action)
 			case "FILE_RESULT":
 				var fr proto.FileResult
 				if m.Decode(&fr) == nil {
@@ -166,28 +218,53 @@ loop:
 			}
 		}
 	}
+
+	cancelUp()
+	if upDone != nil {
+		<-upDone
+	}
+	if sizeErr != nil {
+		return nil, sizeErr
+	}
 	if fileErr != nil {
 		return nil, fileErrToAPI(fileErr)
 	}
 	if result == nil {
 		return nil, proto.Err(0, "NETWORK", "session ended without result")
 	}
-	if !result.Ok { // the writing side already failed its own verify
+	if !result.Ok {
 		return nil, proto.Err(246, proto.CodeHashMismatch, "sha256 mismatch")
 	}
 	if direction == "download" {
-		if err := os.MkdirAll(filepath.Dir(local), 0o755); err != nil {
-			return nil, proto.Err(250, proto.CodeInternal, err.Error())
-		}
-		if err := os.WriteFile(local, downloaded, 0o600); err != nil {
-			return nil, proto.Err(250, proto.CodeInternal, err.Error())
-		}
-		// client-side verify: recompute the hash of what actually arrived
-		chk := sha256.Sum256(downloaded)
-		if hex.EncodeToString(chk[:]) != result.Sha256 {
-			_ = os.Remove(local)
+		gotSum := hex.EncodeToString(dlHash.Sum(nil))
+		if gotSum != result.Sha256 {
 			return nil, proto.Err(246, proto.CodeHashMismatch, "sha256 mismatch")
 		}
+		if dlTmp == nil {
+			// 空文件（0 字节）路径：哈希已校验通过，原子创建空目标文件。
+			dir := filepath.Dir(local)
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return nil, proto.Err(250, proto.CodeInternal, err.Error())
+			}
+			tmp, err := os.CreateTemp(dir, ".xnc-dl-*.part")
+			if err != nil {
+				return nil, proto.Err(250, proto.CodeInternal, err.Error())
+			}
+			dlTmp = tmp
+			dlTmpPath = tmp.Name()
+		}
+		if err := dlTmp.Chmod(0o600); err != nil {
+			return nil, proto.Err(250, proto.CodeInternal, err.Error())
+		}
+		if err := dlTmp.Close(); err != nil {
+			dlTmp = nil
+			return nil, proto.Err(250, proto.CodeInternal, err.Error())
+		}
+		dlTmp = nil
+		if err := os.Rename(dlTmpPath, local); err != nil {
+			return nil, proto.Err(250, proto.CodeInternal, err.Error())
+		}
+		dlTmpPath = ""
 	}
 	return &fileTransferResult{
 		Node:       label,
@@ -198,13 +275,6 @@ loop:
 	}, nil
 }
 
-// runFileTransfer drives `xnc upload` / `xnc download`: resolve node → POST
-// the session request (upload pre-reads the local file for size+sha256 and
-// caps at 256MB) → dial the session WS → upload streams the local file as
-// 64KB binary chunks / download accumulates binary frames → the terminal
-// FILE_RESULT or FILE_ERROR frame ends the loop → download writes the file
-// and re-verifies the sha256 locally (the agent's hash is never trusted
-// blindly: ok=false or a hash mismatch exits 246, FILE_NOT_FOUND 244).
 func runFileTransfer(cmd *cobra.Command, node, direction, local, remote string) error {
 	cl, usage := dial(cmd, true)
 	if usage != "" {
@@ -215,23 +285,23 @@ func runFileTransfer(cmd *cobra.Command, node, direction, local, remote string) 
 		return failAPI(cmd, e)
 	}
 
-	var onUp func(sent, total int)
-	var onDown func(received int)
+	var onUp func(sent, total int64)
+	var onDown func(received int64)
 	if !jsonOut(cmd) {
-		onUp = func(sent, total int) {
-			pct := 100
+		onUp = func(sent, total int64) {
+			pct := int64(100)
 			if total > 0 {
 				pct = sent * 100 / total
 			}
 			fmt.Fprintf(os.Stderr, "\ruploading: %d/%d KB (%d%%)", sent/1024, total/1024, pct)
 		}
-		onDown = func(received int) {
+		onDown = func(received int64) {
 			fmt.Fprintf(os.Stderr, "\rdownloading: %d KB", received/1024)
 		}
 	}
 	res, apiErr := transferFile(cmd.Context(), cl, ref, direction, local, remote, onUp, onDown)
 	if !jsonOut(cmd) {
-		fmt.Fprintf(os.Stderr, "\r%42s\r", "") // clear progress line
+		fmt.Fprintf(os.Stderr, "\r%42s\r", "")
 	}
 	if apiErr != nil {
 		return failAPI(cmd, apiErr)
@@ -247,11 +317,6 @@ func runFileTransfer(cmd *cobra.Command, node, direction, local, remote string) 
 	return nil
 }
 
-// fileErrToAPI maps an agent FILE_ERROR frame to the stable APIError/exit codes:
-// FILE_NOT_FOUND→244, FILE_TOO_LARGE/HASH_MISMATCH→246, else 250
-// (ACCESS_DENIED/INTERNAL included). The agent's readable message field
-// (e.g. the OS error text for a failed rename over a locked exe) is passed
-// through when present, falling back to the code itself.
 func fileErrToAPI(fe *proto.FileError) *proto.APIError {
 	msg := fe.Message
 	switch fe.Code {
