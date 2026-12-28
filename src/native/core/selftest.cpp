@@ -765,13 +765,15 @@ int SelftestMain() {
               s_terminated_events.size() == 1 &&
               s_terminated_events[0] == s_spawn_events[0]);        // old HANDLE
 
-        // Monitor-driven termination (production wiring calls this from the
-        // wts monitor thread; direct call = deterministic coverage).
+        // Monitor-driven termination + immediate auto-respawn (production wiring
+        // calls this from the wts monitor thread; direct call = deterministic coverage).
         WtsSessionChange chg{2, 3, "poll"};
         OnActiveConsoleSessionChanged(chg);
         CHECK("sc-monitor-terminated",
               s_terminated_events.size() == 2 &&
               s_terminated_events[1] == s_spawn_events[1]);
+        CHECK("sc-monitor-auto-respawn",
+              s_spawn_count.load() == 3);
         s_script_session.store(3);
         CHECK("sc-post-monitor-send",
               WriteFrame(c, Frame{0, kMsgStartCapture, 33, {0x03,0,0,0, 0x02,0, '{', '}'}}));
@@ -788,6 +790,10 @@ int SelftestMain() {
               (st2.flags & kFlagError) == 0 &&
               s_terminated_events.size() == 3 &&
               s_terminated_events[2] == s_spawn_events[2]);
+        WtsSessionChange chgAfterStop{3, 4, "poll"};
+        OnActiveConsoleSessionChanged(chgAfterStop);
+        CHECK("sc-no-respawn-after-stop",
+              s_spawn_count.load() == 3);
 
         // ---- 0x0120/0x0121 CreateShell / KillShell (fake token + spawn) ----
         s_script_session.store(1);  // live console = 1 (stubbed wts getter)

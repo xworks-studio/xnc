@@ -64,6 +64,8 @@ enum Op {
     Mouse(u32, i32),
     Key(u16, bool, bool),
     Unicode(u16, bool),
+    /// 采集侧检测到桌面切换后立即通知注入线程重锚输入桌面（绕过轮询限频）。
+    RebindDesktop,
     /// 松开全部按住的键（控制权丢失）
     ReleaseAll,
 }
@@ -90,22 +92,34 @@ fn send_op(op: Op) {
     }
 }
 
+/// 通知注入线程立即重锚当前输入桌面（由采集主循环在检测到桌面切换时调用）。
+pub fn rebind_desktop() {
+    send_op(Op::RebindDesktop);
+}
+
 /// injector 主循环：跟随输入桌面（切换即重锚 + 记日志）→ 串行注入。
-/// 桌面检查每批事件前做一次 + 空闲时 200ms 轮询（登录界面无事件时也要
-/// 跟随到 Winlogon，否则首个按键丢失）。
+/// 桌面检查每批事件前做一次 + 空闲时 50ms 轮询（登录/UAC 界面无事件时
+/// 也能快速跟随到 Winlogon/Default）。
 fn injector_loop(rx: Receiver<Op>) {
     let mut bound = crate::desktop::bind_thread_to_input_desktop()
         .unwrap_or_else(|_| crate::desktop::DEFAULT_DESKTOP.to_string());
     let mut pressed: HashSet<(u16, bool)> = HashSet::new();
     let mut last_check = std::time::Instant::now();
     loop {
-        match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+        match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+            Ok(Op::RebindDesktop) => {
+                force_rebind_desktop(&mut bound, &mut last_check);
+            }
             Ok(op) => {
                 maybe_follow(&mut bound, &mut last_check);
                 inject(op, &mut pressed);
                 // 批量排空（同一 tick 的事件共享一次桌面检查）。
                 while let Ok(op) = rx.try_recv() {
-                    inject(op, &mut pressed);
+                    if matches!(op, Op::RebindDesktop) {
+                        force_rebind_desktop(&mut bound, &mut last_check);
+                    } else {
+                        inject(op, &mut pressed);
+                    }
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -118,9 +132,23 @@ fn injector_loop(rx: Receiver<Op>) {
     }
 }
 
+/// 强制重锚到当前输入桌面（绕过时间限频）。
+fn force_rebind_desktop(bound: &mut String, last_check: &mut std::time::Instant) {
+    *last_check = std::time::Instant::now();
+    match crate::desktop::bind_thread_to_input_desktop() {
+        Ok(new) => {
+            if !new.eq_ignore_ascii_case(bound) {
+                tracing::info!(from = %bound, to = %new, "injector rebound to input desktop");
+            }
+            *bound = new;
+        }
+        Err(e) => tracing::warn!(?e, "injector desktop rebind failed"),
+    }
+}
+
 /// 输入桌面跟随：名字变化才重锚（重锚含 SetThreadDesktop，保守调用）。
 fn maybe_follow(bound: &mut String, last_check: &mut std::time::Instant) {
-    if last_check.elapsed() < std::time::Duration::from_millis(100) {
+    if last_check.elapsed() < std::time::Duration::from_millis(30) {
         return; // 限频：高频事件批不重复查询
     }
     *last_check = std::time::Instant::now();
@@ -155,6 +183,7 @@ fn inject(op: Op, pressed: &mut HashSet<(u16, bool)>) {
             }
         }
         Op::Unicode(unit, up) => send_unicode(unit, up),
+        Op::RebindDesktop => {}
         Op::ReleaseAll => {
             if !pressed.is_empty() {
                 tracing::info!(n = pressed.len(), "releasing held keys after control loss");

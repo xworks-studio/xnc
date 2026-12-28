@@ -79,12 +79,15 @@ pub enum CaptureOutcome<'a> {
     Frame(&'a [u8]),
     /// 画面与光标均无变化（跳过编码）
     NoChange,
+    /// 活动输入桌面切换（如 Default ↔ Winlogon/UAC）：优先原位重绑采集器、保留编码器
+    DesktopSwitch,
     /// 显示器拓扑/分辨率变化，需要重建采集器与编码器
     Reinit,
 }
 
 pub struct ScreenCapturer {
     cap: Capturer,
+    display_index: usize,
     pub width: usize,
     pub height: usize,
     /// 被采集显示器在虚拟屏中的原点（ptScreenPos/SetCursorPos 均为虚拟屏
@@ -97,6 +100,7 @@ pub struct ScreenCapturer {
     /// 连续 WouldBlock 的连击计数（rustdesk try_gdi 同款：DXGI 模式下
     /// 无帧连击；任何成功帧清零；>3 落 GDI。GDI 模式不参与）
     dxgi_no_frame_streak: u32,
+    desktop_check_at: Instant,
     display_check_at: Instant,
     cursor: CursorPainter,
     draw_cursor: bool,
@@ -175,12 +179,14 @@ impl ScreenCapturer {
         }
         Ok(Self {
             cap,
+            display_index: idx,
             width,
             height,
             origin,
             last_raw: Vec::new(),
             composited: Vec::new(),
             dxgi_no_frame_streak: 1,
+            desktop_check_at: Instant::now(),
             display_check_at: Instant::now(),
             cursor: CursorPainter::new(),
             draw_cursor,
@@ -191,6 +197,86 @@ impl ScreenCapturer {
             frames_skipped_equal: 0,
             cursor_only_frames: 0,
         })
+    }
+
+    fn input_desktop_changed(&self) -> bool {
+        match crate::desktop::input_desktop_name() {
+            Ok(name) => !name.eq_ignore_ascii_case(&self.desktop_name),
+            Err(_) => false,
+        }
+    }
+
+    /// 原位重绑到当前输入桌面（如 Default ↔ Winlogon/UAC）：仅重建采集器，
+    /// 返回 `Ok(true)` 表示分辨率未变（上层可保留 VideoEncoder 与单调帧号，
+    /// 仅 force_idr 即可消除 0.5-3s 黑屏/重建抖动）；`Ok(false)` 表示分辨率
+    /// 已变，需上层零退避重建管线。
+    pub fn rebind_input_desktop(&mut self) -> IoResult<bool> {
+        let mut last_err: Option<std::io::Error> = None;
+        for attempt in 0..5 {
+            let desktop_name = crate::desktop::bind_thread_to_input_desktop()
+                .unwrap_or_else(|e| {
+                    tracing::warn!(?e, attempt, "rebind to input desktop failed");
+                    crate::desktop::DEFAULT_DESKTOP.to_string()
+                });
+            let secure = crate::desktop::is_secure(&desktop_name);
+            let mut displays = match Display::all() {
+                Ok(d) => d,
+                Err(e) => {
+                    last_err = Some(e);
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+            };
+            if displays.is_empty() {
+                last_err = Some(std::io::Error::new(ErrorKind::NotFound, "no display found"));
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            let idx = if self.display_index < displays.len() {
+                self.display_index
+            } else {
+                displays.iter().position(|d| d.is_primary()).unwrap_or(0)
+            };
+            let display = displays.swap_remove(idx);
+            let new_w = display.width();
+            let new_h = display.height();
+            let new_origin = display.origin();
+            match Capturer::new(display) {
+                Ok(mut cap) => {
+                    if secure && !cap.is_gdi() && !cap.set_gdi() {
+                        tracing::warn!("secure desktop rebind: GDI switch failed, keeping DXGI");
+                    }
+                    let same_res = new_w == self.width && new_h == self.height;
+                    tracing::info!(
+                        from = %self.desktop_name,
+                        to = %desktop_name,
+                        secure,
+                        gdi = cap.is_gdi(),
+                        same_res,
+                        attempt,
+                        "rebound capturer to input desktop"
+                    );
+                    self.cap = cap;
+                    self.display_index = idx;
+                    self.origin = new_origin;
+                    self.desktop_name = desktop_name;
+                    self.dxgi_no_frame_streak = if secure { 0 } else { 1 };
+                    self.last_raw.clear();
+                    self.composited.clear();
+                    self.force_next = true;
+                    self.desktop_check_at = Instant::now();
+                    self.display_check_at = Instant::now();
+                    return Ok(same_res);
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            std::io::Error::new(ErrorKind::Other, "rebind input desktop exhausted retries")
+        }))
     }
 
     /// 强制下一 tick 产出一帧（即使画面与光标均未变化）。
@@ -206,19 +292,18 @@ impl ScreenCapturer {
 
     /// 拉取一帧。timeout 为 DXGI AcquireNextFrame 等待时长。
     pub fn next(&mut self, timeout: Duration) -> IoResult<CaptureOutcome<'_>> {
+        // 快速输入桌面巡检（每 50ms）：UAC/锁屏/登录桌面切换检测延迟从 500ms 降至 ~50ms。
+        if self.desktop_check_at.elapsed() >= Duration::from_millis(50) {
+            self.desktop_check_at = Instant::now();
+            if self.input_desktop_changed() {
+                tracing::info!(from = %self.desktop_name, "input desktop changed (fast poll)");
+                return Ok(CaptureOutcome::DesktopSwitch);
+            }
+        }
         // 显示器拓扑巡检（每 500ms，rustdesk try_broadcast_display_changed 思路；
         // 1s → 500ms：盒盖过渡时虚拟屏上线的识别延迟减半）
         if self.display_check_at.elapsed() >= Duration::from_millis(500) {
             self.display_check_at = Instant::now();
-            // 安全桌面跟随 ③：输入桌面名变化（Default↔Winlogon，登录/锁屏/
-            // UAC 激活与退出）→ 重建管线（重建即重锚新桌面 + 按 secure 与否
-            // 选 GDI/DXGI）。查询失败不触发（保守：winsta 异常不该杀管线）。
-            if let Ok(name) = crate::desktop::input_desktop_name() {
-                if !name.eq_ignore_ascii_case(&self.desktop_name) {
-                    tracing::warn!(from = %self.desktop_name, to = %name, "input desktop changed, reinit");
-                    return Ok(CaptureOutcome::Reinit);
-                }
-            }
             if let Ok(displays) = Display::all() {
                 let geometry: Vec<(i32, i32, usize, usize)> = displays
                     .iter()
@@ -241,12 +326,13 @@ impl ScreenCapturer {
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 // DXGI 无帧连击 → GDI（忠实移植 rustdesk video_service.rs
                 // @92d787b88 L641/L794-813 的 try_gdi：初值 1，任何成功帧
-                // 清零，>3 落 GDI 且会话内不回切）。本循环 33ms/tick，4 次
-                // 连击 ≈ 132ms——静态桌面健康机同样落 GDI（GDI 功能完备，
-                // 编码仍按变化驱动，rustdesk 实证行为）；无 GPU 机百毫秒级
-                // 恢复出流。决策抽为纯函数 no_frame_action（单测锚定语义）。
+                // 清零，>3 落 GDI 且会话内不回切）。
                 match no_frame_action(self.dxgi_no_frame_streak, self.cap.is_gdi()) {
                     NoFrameAction::FallToGdi => {
+                        if self.input_desktop_changed() {
+                            tracing::info!(from = %self.desktop_name, "input desktop changed on WouldBlock");
+                            return Ok(CaptureOutcome::DesktopSwitch);
+                        }
                         tracing::warn!(
                             streak = self.dxgi_no_frame_streak,
                             "no DXGI frames (4 consecutive ticks), falling back to GDI"
@@ -256,22 +342,36 @@ impl ScreenCapturer {
                         }
                         self.dxgi_no_frame_streak = 0;
                     }
-                    NoFrameAction::Count(next) => self.dxgi_no_frame_streak = next,
+                    NoFrameAction::Count(next) => {
+                        self.dxgi_no_frame_streak = next;
+                        if self.dxgi_no_frame_streak >= 2 && self.input_desktop_changed() {
+                            tracing::info!(from = %self.desktop_name, "input desktop changed on WouldBlock");
+                            return Ok(CaptureOutcome::DesktopSwitch);
+                        }
+                    }
                     NoFrameAction::Idle => {}
                 }
                 return self.cursor_only_or_none();
             }
-            // 显示器消失/会话断开（盒盖面板消亡的典型错误）：GDI 同样救
-            // 不了——跳过 GDI 掩盖直接上抛，pipeline 立即重建并重枚举
-            // （新出现的 IDD 虚拟屏会被采上，缩短合盖过渡黑屏窗口）。
+            // 显示器消失/会话断开（盒盖面板消亡的典型错误）：先判输入桌面切换
+            // （UAC/Winlogon 往往立即触发 DXGI_ERROR_ACCESS_LOST）。
             Err(e)
                 if e.kind() == ErrorKind::ConnectionReset
                     || e.kind() == ErrorKind::ConnectionAborted =>
             {
+                if self.input_desktop_changed() {
+                    tracing::info!(from = %self.desktop_name, ?e, "capture lost due to desktop switch");
+                    return Ok(CaptureOutcome::DesktopSwitch);
+                }
                 tracing::warn!(?e, "capture lost, reinit immediately");
                 return Err(e);
             }
             Err(e) => {
+                // 优先检查是否为输入桌面切换（避免先误切 GDI 浪费一轮）
+                if self.input_desktop_changed() {
+                    tracing::info!(from = %self.desktop_name, ?e, "capture error due to desktop switch");
+                    return Ok(CaptureOutcome::DesktopSwitch);
+                }
                 // 运行中出错 → 尝试切 GDI 再抛给上层重建（rustdesk: "dxgi error, fall back to gdi"）
                 if !self.cap.is_gdi() {
                     let _ = self.cap.set_gdi();

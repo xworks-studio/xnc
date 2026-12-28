@@ -51,8 +51,8 @@
 
 namespace xnc {
 
-// Poll cadence (plan Task 4: 500ms).
-inline constexpr uint32_t kWtsPollMs = 500;
+// Poll cadence (fast fallback floor if a WTS notification is missed).
+inline constexpr uint32_t kWtsPollMs = 200;
 
 // One console-session change: from/to session ids plus the leg that
 // observed it. reason = a WTS notification class name (WtsChangeReasonForCode)

@@ -192,12 +192,14 @@ export default function DesktopLive() {
     setTransferBanner(null);
   }, []);
 
+  const { viewOnly, appendLog } = session;
+
   const runUploads = useCallback(
     async (dir: string, targets: { file: File; remotePath: string }[]) => {
       setLastUploadDir(dir);
       saveLastUploadDir(dir);
       setPendingUploadFiles(null);
-      if (targets.length === 0 || session.viewOnly) return;
+      if (targets.length === 0 || viewOnly) return;
 
       transferAcRef.current?.abort();
       const ac = new AbortController();
@@ -231,7 +233,7 @@ export default function DesktopLive() {
             },
           });
           completed++;
-          session.appendLog(`Uploaded ${file.name} → ${remotePath}`);
+          appendLog(`Uploaded ${file.name} → ${remotePath}`);
         }
         if (!ac.signal.aborted) {
           setTransferBanner({
@@ -254,18 +256,18 @@ export default function DesktopLive() {
           busy: false,
           error: msg,
         });
-        session.appendLog(`Upload failed: ${msg}`);
+        appendLog(`Upload failed: ${msg}`);
       } finally {
         if (transferAcRef.current === ac) transferAcRef.current = null;
       }
     },
-    [nodeId, session.viewOnly, session.appendLog],
+    [nodeId, viewOnly, appendLog],
   );
 
   const runDownloads = useCallback(
     async (files: RemoteClipFile[]) => {
       setDlMenuOpen(false);
-      if (files.length === 0 || session.viewOnly) return;
+      if (files.length === 0 || viewOnly) return;
 
       const oversized = files.find((f) => f.size > FILE_MAX_BYTES);
       if (files.length === 1 && oversized) {
@@ -323,7 +325,7 @@ export default function DesktopLive() {
             },
           });
           completed++;
-          session.appendLog(`Downloaded ${file.name}`);
+          appendLog(`Downloaded ${file.name}`);
         }
         if (!ac.signal.aborted) {
           setTransferBanner({
@@ -346,12 +348,12 @@ export default function DesktopLive() {
           busy: false,
           error: msg,
         });
-        session.appendLog(`Download failed: ${msg}`);
+        appendLog(`Download failed: ${msg}`);
       } finally {
         if (transferAcRef.current === ac) transferAcRef.current = null;
       }
     },
-    [nodeId, session.viewOnly, session.appendLog],
+    [nodeId, viewOnly, appendLog],
   );
 
   const onStageDragEnter = (e: DragEvent<HTMLDivElement>) => {

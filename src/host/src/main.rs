@@ -326,15 +326,24 @@ fn main() -> Result<()> {
     // ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED，进程退出/析构自动恢复
     // ES_CONTINUOUS，无 viewer 时允许机器正常熄屏休眠）。
     let mut keepalive = keepalive::DisplayKeepalive::new();
-    // 重建退避 200ms→100ms 起步：盒盖过渡时第一次重建（面板消亡 → 重枚举
-    // 虚拟屏）尽早发生；封顶 3s 不变（防坏环境下的忙循环）。
+    // 重建退避 100ms 起步：正常桌面/分辨率切换零退避立即重建；错误路径若
+    // 曾稳定运行 ≥5s 则复位退避，彻底消除多次 UAC 切换后永久卡在 3s 的问题。
     let mut backoff = Duration::from_millis(100);
+    let mut cached_encoder: Option<String> = cfg.encoder.clone();
     loop {
-        match run_pipeline(&shared, &cfg, &mut keepalive) {
-            Ok(()) => unreachable!("pipeline only returns on error"),
+        let started = Instant::now();
+        match run_pipeline(&shared, &cfg, &mut keepalive, &mut cached_encoder) {
+            Ok(PipelineExit::DisplayChanged) => {
+                backoff = Duration::from_millis(100);
+                tracing::info!("pipeline restarting immediately after display change");
+                continue;
+            }
             Err(e) => {
                 // 管线重启间隙同步一次 viewer 数：若所有 viewer 已离开则立即释放保活。
                 keepalive.sync(shared.viewers.load(Ordering::SeqCst));
+                if started.elapsed() >= Duration::from_secs(5) {
+                    backoff = Duration::from_millis(100);
+                }
                 tracing::warn!(?e, retry_in_ms = backoff.as_millis() as u64, "pipeline restart");
                 std::thread::sleep(backoff);
                 backoff = (backoff * 2).min(Duration::from_secs(3));
@@ -343,12 +352,18 @@ fn main() -> Result<()> {
     }
 }
 
-/// 一轮完整采集→编码管线；返回 Err 时上层带退避重启（rustdesk SWITCH 模式）。
+enum PipelineExit {
+    /// 正常的显示器分辨率/拓扑变更：零退避立即重建。
+    DisplayChanged,
+}
+
+/// 一轮完整采集→编码管线；返回 DisplayChanged 时零退避重启，返回 Err 时带退避重启。
 fn run_pipeline(
     shared: &Arc<Shared>,
     cfg: &RunConfig,
     keepalive: &mut keepalive::DisplayKeepalive,
-) -> Result<()> {
+    cached_encoder: &mut Option<String>,
+) -> Result<PipelineExit> {
     // 若进入管线时已有活跃 viewer（如重连/分辨率切换后重建），在枚举显示器
     // 前先启用保活并唤醒可能已熄灭的物理屏；无 viewer 时保持释放态。
     keepalive.sync(shared.viewers.load(Ordering::SeqCst));
@@ -376,9 +391,22 @@ fn run_pipeline(
     // 副屏（SetCursorPos 为虚拟屏绝对坐标）
     input::set_viewport((w, h), (ew, eh), capturer.origin);
     let mut scale_buf: Vec<u8> = Vec::new();
-    let mut enc = match &cfg.encoder {
-        Some(name) => VideoEncoder::with_name(name, ew, eh, fps0, bitrate)?,
-        None => VideoEncoder::new(ew, eh, fps0, bitrate)?,
+    let mut enc = match cached_encoder.as_deref() {
+        Some(name) => match VideoEncoder::with_name(name, ew, eh, fps0, bitrate) {
+            Ok(e) => e,
+            Err(e) if cfg.encoder.is_none() => {
+                tracing::warn!(?e, encoder = name, "cached encoder unavailable, re-probing");
+                let fresh = VideoEncoder::new(ew, eh, fps0, bitrate)?;
+                *cached_encoder = Some(fresh.name.clone());
+                fresh
+            }
+            Err(e) => return Err(e),
+        },
+        None => {
+            let fresh = VideoEncoder::new(ew, eh, fps0, bitrate)?;
+            *cached_encoder = Some(fresh.name.clone());
+            fresh
+        }
     };
     shared.set_encoder_meta(EncoderMeta {
         name: enc.name.clone(),
@@ -435,9 +463,25 @@ fn run_pipeline(
         // ---- 采集 ----
         let t_cap = Instant::now();
         match capturer.next(Duration::from_millis(1))? {
-            CaptureOutcome::Reinit => {
-                anyhow::bail!("display changed -> pipeline restart")
+            CaptureOutcome::DesktopSwitch => {
+                // 立即通知输入注入线程重锚桌面，避免 UAC/登录切换后键鼠滞后
+                input::rebind_desktop();
+                match capturer.rebind_input_desktop() {
+                    Ok(true) => {
+                        input::set_viewport((w, h), (ew, eh), capturer.origin);
+                        if let Err(e) = enc.force_idr() {
+                            tracing::warn!(?e, "force_idr on desktop switch failed");
+                        }
+                        tracing::info!("in-place desktop switch completed without pipeline restart");
+                    }
+                    Ok(false) => return Ok(PipelineExit::DisplayChanged),
+                    Err(e) => {
+                        tracing::warn!(?e, "in-place desktop rebind failed, restarting pipeline");
+                        return Err(e.into());
+                    }
+                }
             }
+            CaptureOutcome::Reinit => return Ok(PipelineExit::DisplayChanged),
             CaptureOutcome::NoChange => {}
             CaptureOutcome::Frame(bgra) => {
                 // 未连接不编码（省 CPU；rustdesk 无订阅者时不采）
